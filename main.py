@@ -16,7 +16,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V10"
+APP_VERSION = "V11"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -165,7 +165,7 @@ def init_db():
     c = conn.cursor()
     c.execute(
         """CREATE TABLE IF NOT EXISTS history 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT)"""
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT, audio_engine TEXT)"""
     )
     c.execute("PRAGMA table_info(history)")
     cols = [row[1] for row in c.fetchall()]
@@ -173,16 +173,27 @@ def init_db():
         c.execute("ALTER TABLE history ADD COLUMN audio_b64 TEXT")
     if "audio_mime" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN audio_mime TEXT")
+    if "audio_engine" not in cols:
+        c.execute("ALTER TABLE history ADD COLUMN audio_engine TEXT")
     conn.commit()
     conn.close()
 
 
-def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64="", audio_mime="audio/mp3"):
+def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64="", audio_mime="audio/mp3", audio_engine=""):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     cursor = c.execute(
-        "INSERT INTO history (topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (topic, script, json.dumps(pexels_v), json.dumps(pixabay_v), duration, audio_b64 or "", audio_mime or "audio/mp3"),
+        "INSERT INTO history (topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime, audio_engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            topic,
+            script,
+            json.dumps(pexels_v),
+            json.dumps(pixabay_v),
+            duration,
+            audio_b64 or "",
+            audio_mime or "audio/mp3",
+            audio_engine or "",
+        ),
     )
     new_id = cursor.lastrowid
     conn.commit()
@@ -201,12 +212,12 @@ def update_entry_script(entry_id, script, duration):
     conn.close()
 
 
-def update_entry_audio(entry_id, audio_b64, audio_mime="audio/mp3"):
+def update_entry_audio(entry_id, audio_b64, audio_mime="audio/mp3", audio_engine=""):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
-        "UPDATE history SET audio_b64=?, audio_mime=? WHERE id=?",
-        (audio_b64 or "", audio_mime or "audio/mp3", entry_id),
+        "UPDATE history SET audio_b64=?, audio_mime=?, audio_engine=? WHERE id=?",
+        (audio_b64 or "", audio_mime or "audio/mp3", audio_engine or "", entry_id),
     )
     conn.commit()
     conn.close()
@@ -225,7 +236,7 @@ def get_entry(entry_id):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
-        "SELECT topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime FROM history WHERE id=?",
+        "SELECT topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime, audio_engine FROM history WHERE id=?",
         (entry_id,),
     )
     row = c.fetchone()
@@ -345,9 +356,9 @@ def synthesize_gemini_audio(
                 raw_bytes = base64.b64decode(raw_b64)
                 if "pcm" in mime_type or "l16" in mime_type or mime_type == "audio/raw":
                     wav_bytes = _pcm_to_wav_bytes(raw_bytes, sample_rate=24000, channels=1, sample_width=2)
-                    return wav_bytes, "audio/wav", "wav"
+                    return wav_bytes, "audio/wav", "wav", voice_name
                 ext = "mp3" if "mp3" in mime_type or "mpeg" in mime_type else "wav"
-                return raw_bytes, mime_type, ext
+                return raw_bytes, mime_type, ext, voice_name
 
         last_err = f"Gemini ({m_name}) returned no inline audio part."
 
@@ -386,10 +397,10 @@ def synthesize_voiceover(
     if not spoken_text:
         raise ValueError("Script text is empty after cleaning.")
 
-    # 1) المحاولة الأساسية عبر إخراج الصوت من Gemini بنفس مفتاح GOOGLE_API_KEY
+    gemini_reason = ""
     if GOOGLE_API_KEY:
         try:
-            audio_bytes, mime_type, ext = synthesize_gemini_audio(
+            audio_bytes, mime_type, ext, g_voice = synthesize_gemini_audio(
                 api_key=GOOGLE_API_KEY,
                 model_name=model_name,
                 spoken_text=spoken_text,
@@ -398,12 +409,10 @@ def synthesize_voiceover(
                 tone_name=tone_name,
             )
             if audio_bytes:
-                voice_label = GEMINI_VOICE_MAP.get(voice_gender, {}).get(tone_name, "Gemini")
-                return audio_bytes, mime_type, ext, f"Gemini Audio ({voice_label})"
-        except Exception:
-            pass
+                return audio_bytes, mime_type, ext, f"Gemini Audio ({g_voice})", ""
+        except Exception as e:
+            gemini_reason = str(e)
 
-    # 2) احتياط عبر Edge TTS
     lang_code = detect_tts_lang(spoken_text)
     tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
     rate_str = tone_cfg["rate_slow"] if speed_option == "Slow" else tone_cfg["rate_normal"]
@@ -414,16 +423,17 @@ def synthesize_voiceover(
         try:
             audio_data = _run_edge_tts_sync(spoken_text, edge_voice, rate_str, pitch_str)
             if audio_data:
-                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice})"
-        except Exception:
-            pass
+                note = f"Fallback used ({gemini_reason})" if gemini_reason else ""
+                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice})", note
+        except Exception as ee:
+            gemini_reason = f"{gemini_reason} | Edge TTS: {ee}".strip(" |")
 
-    # 3) احتياط أخير عبر gTTS
     buf = io.BytesIO()
     tts = gTTS(text=spoken_text, lang=lang_code, slow=(speed_option == "Slow"))
     tts.write_to_fp(buf)
     buf.seek(0)
-    return buf.read(), "audio/mp3", "mp3", "gTTS Fallback"
+    note = f"Fallback used ({gemini_reason})" if gemini_reason else ""
+    return buf.read(), "audio/mp3", "mp3", "gTTS Fallback", note
 
 
 def generate_gemini_script(api_key: str, model_name: str, prompt_text: str, retries: int = 2) -> str:
@@ -566,7 +576,7 @@ if "view_id" in st.session_state:
     current_id = st.session_state["view_id"]
     res = get_entry(current_id)
     if res:
-        topic, script, pexels_json, pixabay_json, duration_info, audio_b64, audio_mime = res
+        topic, script, pexels_json, pixabay_json, duration_info, audio_b64, audio_mime, audio_engine = res
         v_pexels = json.loads(pexels_json or "[]")
         v_pixabay = json.loads(pixabay_json or "[]")
         active_mime = audio_mime or "audio/mp3"
@@ -651,7 +661,7 @@ if "view_id" in st.session_state:
             else:
                 try:
                     with st.spinner("Synthesizing voiceover..."):
-                        audio_bytes, mime_type, ext, engine_used = synthesize_voiceover(
+                        audio_bytes, mime_type, ext, engine_used, fallback_note = synthesize_voiceover(
                             text=text_for_audio,
                             model_name=selected_model,
                             voice_gender=voice_gender,
@@ -661,16 +671,21 @@ if "view_id" in st.session_state:
                         encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
                         new_dur = compute_duration_info(text_for_audio)
                         update_entry_script(current_id, text_for_audio, new_dur)
-                        update_entry_audio(current_id, encoded_audio, audio_mime=mime_type)
+                        update_entry_audio(current_id, encoded_audio, audio_mime=mime_type, audio_engine=engine_used)
                         audio_b64 = encoded_audio
                         active_mime = mime_type
+                        audio_engine = engine_used
                         st.session_state[f"audio_ext_{current_id}"] = ext
-                    st.success(f"Audio ready via {engine_used} ({voice_tone} | {voice_gender} | {reading_speed}).")
+                    st.success(f"Engine: {engine_used} ({voice_tone} | {voice_gender} | {reading_speed}).")
+                    if fallback_note:
+                        st.caption(fallback_note)
                 except Exception as e:
                     st.error(f"🚨 Audio Error: {str(e)}")
 
         if audio_b64:
             try:
+                if audio_engine:
+                    st.caption(f"Current Audio Engine: {audio_engine}")
                 audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
                 dl_ext = st.session_state.get(f"audio_ext_{current_id}", "wav" if "wav" in active_mime else "mp3")
                 st.audio(audio_bytes, format=active_mime)
@@ -755,7 +770,7 @@ else:
                 progress_bar.progress(65)
                 v_pexels, v_pixabay = fetch_media_clips(topic, needed_clips)
 
-                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3")
+                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3", audio_engine="")
                 st.session_state["view_id"] = new_id
                 progress_bar.progress(100)
                 st.success("✨ Generation Complete!")
