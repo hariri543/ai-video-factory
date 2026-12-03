@@ -2,6 +2,8 @@ import streamlit as st
 import os
 import re
 import asyncio
+import subprocess
+import tempfile
 import requests
 import sqlite3
 import json
@@ -16,7 +18,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V13"
+APP_VERSION = "V14"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -33,6 +35,7 @@ GOOGLE_API_KEY = sanitize_ascii_key(
 )
 PEXELS_API_KEY = sanitize_ascii_key(os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", ""))
 PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", ""))
+DEFAULT_PIPER_MODEL = (os.getenv("PIPER_MODEL_PATH") or st.secrets.get("PIPER_MODEL_PATH", "") or "voices/ar_JO-kareem-medium.onnx").strip()
 
 MODEL_CATALOG = {
     "Google Gemini": [
@@ -106,6 +109,8 @@ TONE_PROFILES = {
         "rate_normal": "-8%",
         "rate_slow": "-22%",
         "pitch": "-4Hz",
+        "piper_scale_normal": "1.05",
+        "piper_scale_slow": "1.25",
     },
     "Political": {
         "default_speed": "Normal",
@@ -113,6 +118,8 @@ TONE_PROFILES = {
         "rate_normal": "+2%",
         "rate_slow": "-15%",
         "pitch": "-2Hz",
+        "piper_scale_normal": "0.98",
+        "piper_scale_slow": "1.18",
     },
     "Economic": {
         "default_speed": "Normal",
@@ -120,6 +127,8 @@ TONE_PROFILES = {
         "rate_normal": "+0%",
         "rate_slow": "-15%",
         "pitch": "+0Hz",
+        "piper_scale_normal": "1.0",
+        "piper_scale_slow": "1.2",
     },
     "Children": {
         "default_speed": "Slow",
@@ -127,6 +136,8 @@ TONE_PROFILES = {
         "rate_normal": "-12%",
         "rate_slow": "-25%",
         "pitch": "+8Hz",
+        "piper_scale_normal": "1.15",
+        "piper_scale_slow": "1.32",
     },
     "General": {
         "default_speed": "Normal",
@@ -134,6 +145,8 @@ TONE_PROFILES = {
         "rate_normal": "+0%",
         "rate_slow": "-15%",
         "pitch": "+0Hz",
+        "piper_scale_normal": "1.0",
+        "piper_scale_slow": "1.2",
     },
 }
 
@@ -273,6 +286,76 @@ def detect_tts_lang(text: str) -> str:
     return "en"
 
 
+def synthesize_piper_offline(
+    spoken_text: str,
+    model_path: str,
+    speed_option: str = "Normal",
+    tone_name: str = "Documentary",
+):
+    model_file = (model_path or "").strip()
+    if not model_file or not os.path.isfile(model_file):
+        raise FileNotFoundError(
+            f"Piper model file not found at '{model_file}'. Place a valid .onnx voice model (and .onnx.json) there or set PIPER_MODEL_PATH."
+        )
+
+    tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
+    length_scale = tone_cfg["piper_scale_slow"] if speed_option == "Slow" else tone_cfg["piper_scale_normal"]
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+        wav_path = tmp_wav.name
+
+    try:
+        # محاولة تشغيل أداة سطر الأوامر piper أو وحدة python -m piper
+        cmd_candidates = [
+            ["piper", "--model", model_file, "--output_file", wav_path, "--length_scale", str(length_scale)],
+            ["python", "-m", "piper", "--model", model_file, "--output_file", wav_path, "--length_scale", str(length_scale)],
+        ]
+        last_err = ""
+        for cmd in cmd_candidates:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=spoken_text,
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    timeout=60,
+                )
+                if proc.returncode == 0 and os.path.isfile(wav_path) and os.path.getsize(wav_path) > 0:
+                    with open(wav_path, "rb") as f:
+                        wav_bytes = f.read()
+                    model_label = os.path.basename(model_file)
+                    return wav_bytes, "audio/wav", "wav", f"Piper Offline ({model_label} | scale {length_scale})"
+                last_err = (proc.stderr or proc.stdout or "").strip() or f"exit code {proc.returncode}"
+            except FileNotFoundError:
+                last_err = f"Command not found: {cmd[0]}"
+                continue
+
+        # محاولة استدعاء حزمة piper عبر Python إن كانت مثبتة كحزمة
+        try:
+            from piper import PiperVoice
+
+            voice = PiperVoice.load(model_file)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                voice.synthesize_wav(spoken_text, wf)
+            buf.seek(0)
+            wav_bytes = buf.read()
+            if wav_bytes:
+                model_label = os.path.basename(model_file)
+                return wav_bytes, "audio/wav", "wav", f"Piper Python ({model_label})"
+        except Exception as py_err:
+            last_err = f"{last_err} | Python API: {py_err}".strip(" |")
+
+        raise Exception(f"Piper offline synthesis failed: {last_err}")
+    finally:
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+
 def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -409,10 +492,20 @@ def synthesize_voiceover(
     speed_option: str = "Normal",
     tone_name: str = "Documentary",
     engine_mode: str = "Auto (Gemini -> Edge TTS)",
+    piper_model_path: str = DEFAULT_PIPER_MODEL,
 ):
     spoken_text = clean_text_for_voiceover(text)
     if not spoken_text:
         raise ValueError("Script text is empty after cleaning.")
+
+    if engine_mode == "Piper TTS (Local Offline)":
+        audio_bytes, mime_type, ext, piper_label = synthesize_piper_offline(
+            spoken_text=spoken_text,
+            model_path=piper_model_path,
+            speed_option=speed_option,
+            tone_name=tone_name,
+        )
+        return audio_bytes, mime_type, ext, piper_label, ""
 
     if engine_mode == "Gemini Audio Only":
         audio_bytes, mime_type, ext, g_voice = synthesize_gemini_audio(
@@ -676,7 +769,12 @@ if "view_id" in st.session_state:
         with v_col4:
             engine_mode = st.selectbox(
                 "Audio Engine Mode:",
-                ["Auto (Gemini -> Edge TTS)", "Edge TTS (Fast Neural)", "Gemini Audio Only"],
+                [
+                    "Auto (Gemini -> Edge TTS)",
+                    "Piper TTS (Local Offline)",
+                    "Edge TTS (Fast Neural)",
+                    "Gemini Audio Only",
+                ],
                 key=f"engine_mode_{current_id}",
             )
         with v_col5:
@@ -685,6 +783,14 @@ if "view_id" in st.session_state:
             has_existing_audio = bool(audio_b64)
             audio_btn_label = "🔁 Re-generate Audio" if has_existing_audio else "🔊 Generate Audio"
             gen_audio_clicked = st.button(audio_btn_label, key=f"gen_audio_{current_id}")
+
+        piper_model_input = DEFAULT_PIPER_MODEL
+        if engine_mode == "Piper TTS (Local Offline)":
+            piper_model_input = st.text_input(
+                "Piper Local .onnx Model Path (offline):",
+                value=DEFAULT_PIPER_MODEL,
+                key=f"piper_model_{current_id}",
+            )
 
         if gen_audio_clicked:
             text_for_audio = clean_text_for_voiceover(edited_script or "")
@@ -700,6 +806,7 @@ if "view_id" in st.session_state:
                             speed_option=reading_speed,
                             tone_name=voice_tone,
                             engine_mode=engine_mode,
+                            piper_model_path=piper_model_input,
                         )
                         encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
                         new_dur = compute_duration_info(text_for_audio)
