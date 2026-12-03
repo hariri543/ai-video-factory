@@ -56,6 +56,25 @@ def get_entry(entry_id):
     return row
 
 
+def extract_groq_script(response):
+    try:
+        data = response.json()
+    except ValueError:
+        raise Exception(f"Non-JSON response from Groq (HTTP {response.status_code}): {response.text[:300]}")
+
+    if not response.ok or "choices" not in data:
+        if isinstance(data, dict) and isinstance(data.get("error"), dict):
+            msg = data["error"].get("message") or json.dumps(data["error"])
+            raise Exception(f"Groq API Error (HTTP {response.status_code}): {msg}")
+        raise Exception(f"Unexpected Groq response (HTTP {response.status_code}): {str(data)[:300]}")
+
+    choices = data.get("choices") or []
+    if not choices or "message" not in choices[0] or "content" not in choices[0]["message"]:
+        raise Exception(f"Groq returned empty choices: {str(data)[:300]}")
+
+    return choices[0]["message"]["content"]
+
+
 init_db()
 
 st.set_page_config(page_title="Mohab AI Video Factory", layout="wide")
@@ -135,7 +154,10 @@ else:
             try:
                 status_msg.info("⏳ Step 1: Brainstorming Script...")
                 progress_bar.progress(20)
-                headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+                headers = {
+                    "Authorization": f"Bearer {GROQ_API_KEY.strip()}",
+                    "Content-Type": "application/json",
+                }
                 payload = {
                     "model": selected_model,
                     "messages": [{"role": "user", "content": f"Write a detailed video script about {topic}"}],
@@ -146,7 +168,7 @@ else:
                     headers=headers,
                     timeout=30,
                 )
-                script = res.json()["choices"][0]["message"]["content"]
+                script = extract_groq_script(res)
 
                 word_count = len(script.split())
                 est_seconds = math.ceil(word_count / 2.5)
@@ -155,23 +177,38 @@ else:
 
                 status_msg.info("🔍 Step 2: Fetching clips from Pexels...")
                 progress_bar.progress(50)
-                pex_headers = {"Authorization": PEXELS_API_KEY}
-                pex_res = requests.get(
-                    f"https://api.pexels.com/videos/search?query={topic}&per_page={needed_clips}",
-                    headers=pex_headers,
-                    timeout=20,
-                )
-                v_pexels = [v["video_files"][0]["link"] for v in pex_res.json().get("videos", []) if v.get("video_files")]
+                v_pexels = []
+                if PEXELS_API_KEY:
+                    pex_headers = {"Authorization": PEXELS_API_KEY.strip()}
+                    pex_res = requests.get(
+                        f"https://api.pexels.com/videos/search?query={topic}&per_page={needed_clips}",
+                        headers=pex_headers,
+                        timeout=20,
+                    )
+                    if pex_res.ok:
+                        v_pexels = [
+                            v["video_files"][0]["link"]
+                            for v in pex_res.json().get("videos", [])
+                            if v.get("video_files")
+                        ]
 
                 status_msg.info("🔍 Step 3: Fetching clips from Pixabay...")
                 progress_bar.progress(80)
-                pix_params = {"key": PIXABAY_API_KEY, "q": topic, "per_page": needed_clips, "video_type": "film"}
-                pix_res = requests.get("https://pixabay.com/api/videos/", params=pix_params, timeout=20)
-                v_pixabay = [
-                    h["videos"]["medium"]["url"]
-                    for h in pix_res.json().get("hits", [])
-                    if h.get("videos", {}).get("medium", {}).get("url")
-                ]
+                v_pixabay = []
+                if PIXABAY_API_KEY:
+                    pix_params = {
+                        "key": PIXABAY_API_KEY.strip(),
+                        "q": topic,
+                        "per_page": needed_clips,
+                        "video_type": "film",
+                    }
+                    pix_res = requests.get("https://pixabay.com/api/videos/", params=pix_params, timeout=20)
+                    if pix_res.ok:
+                        v_pixabay = [
+                            h["videos"]["medium"]["url"]
+                            for h in pix_res.json().get("hits", [])
+                            if h.get("videos", {}).get("medium", {}).get("url")
+                        ]
 
                 new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text)
                 st.session_state["view_id"] = new_id
