@@ -9,13 +9,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-APP_VERSION = "V2"
+APP_VERSION = "V3"
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY", "")
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY") or st.secrets.get("DEEPSEEK_API_KEY", "")
-TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY") or st.secrets.get("TOGETHER_API_KEY", "")
-PEXELS_API_KEY = os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", "")
-PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", "")
+
+def sanitize_ascii_key(raw_key: str) -> str:
+    if not raw_key:
+        return ""
+    return raw_key.encode("ascii", "ignore").decode("ascii").strip()
+
+
+GROQ_API_KEY = sanitize_ascii_key(os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY", ""))
+DEEPSEEK_API_KEY = sanitize_ascii_key(os.getenv("DEEPSEEK_API_KEY") or st.secrets.get("DEEPSEEK_API_KEY", ""))
+TOGETHER_API_KEY = sanitize_ascii_key(os.getenv("TOGETHER_API_KEY") or st.secrets.get("TOGETHER_API_KEY", ""))
+PEXELS_API_KEY = sanitize_ascii_key(os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", ""))
+PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", ""))
 
 MODEL_CATALOG = {
     "Groq": [
@@ -82,18 +89,18 @@ def resolve_provider_config(provider_name):
     if provider_name == "DeepSeek":
         return {
             "url": "https://api.deepseek.com/chat/completions",
-            "api_key": DEEPSEEK_API_KEY.strip(),
+            "api_key": sanitize_ascii_key(DEEPSEEK_API_KEY),
             "label": "DeepSeek API Key",
         }
     if provider_name == "Together":
         return {
             "url": "https://api.together.xyz/v1/chat/completions",
-            "api_key": TOGETHER_API_KEY.strip(),
+            "api_key": sanitize_ascii_key(TOGETHER_API_KEY),
             "label": "Together API Key",
         }
     return {
         "url": "https://api.groq.com/openai/v1/chat/completions",
-        "api_key": GROQ_API_KEY.strip(),
+        "api_key": sanitize_ascii_key(GROQ_API_KEY),
         "label": "Groq API Key",
     }
 
@@ -130,7 +137,7 @@ selected_provider = st.sidebar.selectbox("AI Provider:", providers)
 available_models = MODEL_CATALOG[selected_provider]
 preset_model = st.sidebar.selectbox("Active AI Model:", available_models)
 custom_model = st.sidebar.text_input("Custom Model ID (optional):", placeholder="Leave empty to use selection above")
-selected_model = custom_model.strip() if custom_model.strip() else preset_model
+selected_model = sanitize_ascii_key(custom_model) if sanitize_ascii_key(custom_model) else preset_model
 
 st.sidebar.divider()
 st.sidebar.subheader("Recent Generations")
@@ -193,8 +200,9 @@ else:
 
     if st.button("Generate & Compare Assets"):
         provider_cfg = resolve_provider_config(selected_provider)
-        if not provider_cfg["api_key"]:
-            st.error(f"❌ {provider_cfg['label']} is missing.")
+        clean_api_key = sanitize_ascii_key(provider_cfg["api_key"])
+        if not clean_api_key:
+            st.error(f"❌ {provider_cfg['label']} is missing or invalid.")
         elif not topic:
             st.warning("⚠️ Please enter a topic.")
         else:
@@ -204,7 +212,7 @@ else:
                 status_msg.info("⏳ Step 1: Brainstorming Script...")
                 progress_bar.progress(20)
                 headers = {
-                    "Authorization": f"Bearer {provider_cfg['api_key']}",
+                    "Authorization": f"Bearer {clean_api_key}",
                     "Content-Type": "application/json",
                 }
                 payload = {
@@ -228,7 +236,7 @@ else:
                 progress_bar.progress(50)
                 v_pexels = []
                 if PEXELS_API_KEY:
-                    pex_headers = {"Authorization": PEXELS_API_KEY.strip()}
+                    pex_headers = {"Authorization": PEXELS_API_KEY}
                     pex_res = requests.get(
                         f"https://api.pexels.com/videos/search?query={topic}&per_page={needed_clips}",
                         headers=pex_headers,
@@ -246,7 +254,7 @@ else:
                 v_pixabay = []
                 if PIXABAY_API_KEY:
                     pix_params = {
-                        "key": PIXABAY_API_KEY.strip(),
+                        "key": PIXABAY_API_KEY,
                         "q": topic,
                         "per_page": needed_clips,
                         "video_type": "film",
