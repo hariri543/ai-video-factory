@@ -1,6 +1,7 @@
 import streamlit as st
 import os
 import re
+import asyncio
 import requests
 import sqlite3
 import json
@@ -10,10 +11,11 @@ import base64
 import io
 from dotenv import load_dotenv
 from gtts import gTTS
+import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V8"
+APP_VERSION = "V9"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -39,27 +41,47 @@ MODEL_CATALOG = {
     ],
 }
 
+VOICE_CATALOG = {
+    "ar": {
+        "Female": {
+            "Documentary": "ar-SA-ZariyahNeural",
+            "Political": "ar-AE-FatimaNeural",
+            "Economic": "ar-EG-SalmaNeural",
+            "Children": "ar-SA-ZariyahNeural",
+            "General": "ar-EG-SalmaNeural",
+        },
+        "Male": {
+            "Documentary": "ar-SA-HamedNeural",
+            "Political": "ar-AE-HamdanNeural",
+            "Economic": "ar-EG-ShakirNeural",
+            "Children": "ar-EG-ShakirNeural",
+            "General": "ar-SA-HamedNeural",
+        },
+    },
+    "en": {
+        "Female": {
+            "Documentary": "en-US-AriaNeural",
+            "Political": "en-GB-SoniaNeural",
+            "Economic": "en-US-JennyNeural",
+            "Children": "en-US-AnaNeural",
+            "General": "en-US-JennyNeural",
+        },
+        "Male": {
+            "Documentary": "en-GB-RyanNeural",
+            "Political": "en-US-GuyNeural",
+            "Economic": "en-US-ChristopherNeural",
+            "Children": "en-US-GuyNeural",
+            "General": "en-US-GuyNeural",
+        },
+    },
+}
+
 TONE_PROFILES = {
-    "Documentary": {
-        "default_speed": "Normal",
-        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
-    },
-    "Political": {
-        "default_speed": "Normal",
-        "tld": {"en": {"Female": "ca", "Male": "com.au"}, "ar": {"Female": "ae", "Male": "com.sa"}},
-    },
-    "Economic": {
-        "default_speed": "Normal",
-        "tld": {"en": {"Female": "co.in", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
-    },
-    "Children": {
-        "default_speed": "Slow",
-        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
-    },
-    "General": {
-        "default_speed": "Normal",
-        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
-    },
+    "Documentary": {"default_speed": "Normal", "rate_normal": "-5%", "rate_slow": "-18%", "pitch": "-2Hz"},
+    "Political": {"default_speed": "Normal", "rate_normal": "-3%", "rate_slow": "-15%", "pitch": "-1Hz"},
+    "Economic": {"default_speed": "Normal", "rate_normal": "+0%", "rate_slow": "-12%", "pitch": "+0Hz"},
+    "Children": {"default_speed": "Slow", "rate_normal": "-8%", "rate_slow": "-20%", "pitch": "+4Hz"},
+    "General": {"default_speed": "Normal", "rate_normal": "+0%", "rate_slow": "-15%", "pitch": "+0Hz"},
 }
 
 DEFAULT_PROMPT_TEMPLATE = (
@@ -182,6 +204,27 @@ def detect_tts_lang(text: str) -> str:
     return "en"
 
 
+async def _edge_synthesize_async(text: str, voice_name: str, rate_str: str, pitch_str: str) -> bytes:
+    communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str, pitch=pitch_str)
+    buf = io.BytesIO()
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio" and chunk.get("data"):
+            buf.write(chunk["data"])
+    buf.seek(0)
+    return buf.read()
+
+
+def _run_edge_tts_sync(text: str, voice_name: str, rate_str: str, pitch_str: str) -> bytes:
+    try:
+        return asyncio.run(_edge_synthesize_async(text, voice_name, rate_str, pitch_str))
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(_edge_synthesize_async(text, voice_name, rate_str, pitch_str))
+        finally:
+            loop.close()
+
+
 def synthesize_tts_mp3(
     text: str,
     voice_gender: str = "Female",
@@ -193,12 +236,22 @@ def synthesize_tts_mp3(
         raise ValueError("Script text is empty after cleaning.")
 
     lang_code = detect_tts_lang(spoken_text)
-    slow_flag = speed_option == "Slow"
     tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
-    tld_choice = tone_cfg["tld"].get(lang_code, {}).get(voice_gender, "com")
+    rate_str = tone_cfg["rate_slow"] if speed_option == "Slow" else tone_cfg["rate_normal"]
+    pitch_str = tone_cfg["pitch"]
+    voice_name = VOICE_CATALOG.get(lang_code, VOICE_CATALOG["en"]).get(voice_gender, {}).get(tone_name)
 
+    if voice_name:
+        try:
+            audio_data = _run_edge_tts_sync(spoken_text, voice_name, rate_str, pitch_str)
+            if audio_data:
+                return audio_data
+        except Exception:
+            pass
+
+    # احتياط تلقائي عبر gTTS إذا تعذّر الاتصال بخدمة Edge الصوتية
     buf = io.BytesIO()
-    tts = gTTS(text=spoken_text, lang=lang_code, tld=tld_choice, slow=slow_flag)
+    tts = gTTS(text=spoken_text, lang=lang_code, slow=(speed_option == "Slow"))
     tts.write_to_fp(buf)
     buf.seek(0)
     return buf.read()
@@ -427,7 +480,7 @@ if "view_id" in st.session_state:
                 st.warning("⚠️ Script text is empty. Add or generate text first.")
             else:
                 try:
-                    with st.spinner("Synthesizing clean voiceover..."):
+                    with st.spinner("Synthesizing natural voiceover..."):
                         mp3_bytes = synthesize_tts_mp3(
                             text=text_for_audio,
                             voice_gender=voice_gender,
