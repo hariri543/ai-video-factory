@@ -737,20 +737,59 @@ def build_all_clips_catalog(v_pexels, v_pixabay, v_coverr):
     return catalog
 
 
+def _clip_master_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_sel_master_{entry_id}_{clip_id}"
+
+
+def _clip_cmp_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_sel_{entry_id}_{clip_id}_cmp"
+
+
+def _clip_vert_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_sel_{entry_id}_{clip_id}_vert"
+
+
+def _sync_clip_toggle(entry_id: int, clip_id: str, src_key: str, dst_key: str):
+    val = bool(st.session_state.get(src_key, False))
+    st.session_state[dst_key] = val
+    st.session_state[_clip_master_key(entry_id, clip_id)] = val
+
+
+def _set_all_clips_selection(entry_id: int, catalog: list, state_val: bool):
+    for item in catalog:
+        cid = item["id"]
+        st.session_state[_clip_master_key(entry_id, cid)] = state_val
+        st.session_state[_clip_cmp_key(entry_id, cid)] = state_val
+        st.session_state[_clip_vert_key(entry_id, cid)] = state_val
+
+
 def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_urls: list):
     saved_set = set(saved_selected_urls or [])
-    has_any_key = any(f"clip_sel_{entry_id}_{item['id']}" in st.session_state for item in catalog)
-    if not has_any_key:
-        for item in catalog:
-            key = f"clip_sel_{entry_id}_{item['id']}"
-            st.session_state[key] = item["url"] in saved_set
+    for item in catalog:
+        cid = item["id"]
+        m_key = _clip_master_key(entry_id, cid)
+        c_key = _clip_cmp_key(entry_id, cid)
+        v_key = _clip_vert_key(entry_id, cid)
+        if m_key not in st.session_state:
+            st.session_state[m_key] = item["url"] in saved_set
+        val = bool(st.session_state[m_key])
+        if c_key not in st.session_state:
+            st.session_state[c_key] = val
+        if v_key not in st.session_state:
+            st.session_state[v_key] = val
 
 
 def collect_selected_clips(entry_id: int, catalog: list):
     selected = []
     for item in catalog:
-        key = f"clip_sel_{entry_id}_{item['id']}"
-        if st.session_state.get(key, False):
+        cid = item["id"]
+        val = bool(
+            st.session_state.get(
+                _clip_master_key(entry_id, cid),
+                st.session_state.get(_clip_cmp_key(entry_id, cid), False),
+            )
+        )
+        if val:
             selected.append(item)
     return selected
 
@@ -1181,13 +1220,11 @@ if "view_id" in st.session_state:
         sel_col1, sel_col2, sel_col3 = st.columns(3)
         with sel_col1:
             if st.button("✅ Select All Clips", key=f"sel_all_{current_id}"):
-                for item in clips_catalog:
-                    st.session_state[f"clip_sel_{current_id}_{item['id']}"] = True
+                _set_all_clips_selection(current_id, clips_catalog, True)
                 st.rerun()
         with sel_col2:
             if st.button("⬜ Clear Selection", key=f"clr_all_{current_id}"):
-                for item in clips_catalog:
-                    st.session_state[f"clip_sel_{current_id}_{item['id']}"] = False
+                _set_all_clips_selection(current_id, clips_catalog, False)
                 st.rerun()
         with sel_col3:
             if st.button("💾 Save Selected Clips for Render", key=f"save_sel_{current_id}"):
@@ -1272,27 +1309,36 @@ if "view_id" in st.session_state:
                 st.subheader("🔵 Pexels Results")
                 for idx, v in enumerate(v_pexels):
                     st.video(v)
+                    cid = f"pexels_{idx}"
                     st.checkbox(
                         f"Include Pexels #{idx+1} in render",
-                        key=f"clip_sel_{current_id}_pexels_{idx}",
+                        key=_clip_cmp_key(current_id, cid),
+                        on_change=_sync_clip_toggle,
+                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
                     )
                     st.markdown(f"[⬇️ Download Pexels {idx+1}]({v})")
             with col2:
                 st.subheader("🟢 Pixabay Results")
                 for idx, v in enumerate(v_pixabay):
                     st.video(v)
+                    cid = f"pixabay_{idx}"
                     st.checkbox(
                         f"Include Pixabay #{idx+1} in render",
-                        key=f"clip_sel_{current_id}_pixabay_{idx}",
+                        key=_clip_cmp_key(current_id, cid),
+                        on_change=_sync_clip_toggle,
+                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
                     )
                     st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
             with col3:
                 st.subheader("🟣 Coverr Results")
                 for idx, v in enumerate(v_coverr):
                     st.video(v)
+                    cid = f"coverr_{idx}"
                     st.checkbox(
                         f"Include Coverr #{idx+1} in render",
-                        key=f"clip_sel_{current_id}_coverr_{idx}",
+                        key=_clip_cmp_key(current_id, cid),
+                        on_change=_sync_clip_toggle,
+                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
                     )
                     st.markdown(f"[⬇️ Download Coverr {idx+1}]({v})")
 
@@ -1302,9 +1348,12 @@ if "view_id" in st.session_state:
             st.markdown("#### Pexels Clips")
             for idx, v in enumerate(v_pexels):
                 st.video(v)
+                cid = f"pexels_{idx}"
                 st.checkbox(
                     f"Include Pexels #{idx+1} in render",
-                    key=f"clip_sel_{current_id}_pexels_{idx}",
+                    key=_clip_vert_key(current_id, cid),
+                    on_change=_sync_clip_toggle,
+                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
                 )
                 st.write(f"Source: Pexels Clip {idx+1}")
 
@@ -1312,9 +1361,12 @@ if "view_id" in st.session_state:
             st.markdown("#### Pixabay Clips")
             for idx, v in enumerate(v_pixabay):
                 st.video(v)
+                cid = f"pixabay_{idx}"
                 st.checkbox(
                     f"Include Pixabay #{idx+1} in render",
-                    key=f"clip_sel_{current_id}_pixabay_{idx}",
+                    key=_clip_vert_key(current_id, cid),
+                    on_change=_sync_clip_toggle,
+                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
                 )
                 st.write(f"Source: Pixabay Clip {idx+1}")
 
@@ -1322,9 +1374,12 @@ if "view_id" in st.session_state:
             st.markdown("#### Coverr Clips")
             for idx, v in enumerate(v_coverr):
                 st.video(v)
+                cid = f"coverr_{idx}"
                 st.checkbox(
                     f"Include Coverr #{idx+1} in render",
-                    key=f"clip_sel_{current_id}_coverr_{idx}",
+                    key=_clip_vert_key(current_id, cid),
+                    on_change=_sync_clip_toggle,
+                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
                 )
                 st.write(f"Source: Coverr Clip {idx+1}")
 
