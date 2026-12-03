@@ -16,7 +16,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V11"
+APP_VERSION = "V12"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -36,16 +36,16 @@ PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.
 
 MODEL_CATALOG = {
     "Google Gemini": [
+        "gemini-3.8-flash",
         "gemini-2.5-flash",
-        "gemini-2.0-flash",
         "gemini-2.5-pro",
     ],
 }
 
 GEMINI_AUDIO_MODELS = [
+    "gemini-3.8-flash",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
-    "gemini-2.0-flash",
 ]
 
 GEMINI_VOICE_MAP = {
@@ -104,30 +104,30 @@ TONE_PROFILES = {
     "Documentary": {
         "default_speed": "Normal",
         "direction": "Speak in a calm, authoritative, narrative documentary style.",
-        "rate_normal": "-5%",
-        "rate_slow": "-18%",
-        "pitch": "-2Hz",
+        "rate_normal": "-8%",
+        "rate_slow": "-22%",
+        "pitch": "-4Hz",
     },
     "Political": {
         "default_speed": "Normal",
         "direction": "Speak in a measured, formal, analytical political broadcast style.",
-        "rate_normal": "-3%",
+        "rate_normal": "+2%",
         "rate_slow": "-15%",
-        "pitch": "-1Hz",
+        "pitch": "-2Hz",
     },
     "Economic": {
         "default_speed": "Normal",
         "direction": "Speak in a clear, structured, objective economic commentary style.",
         "rate_normal": "+0%",
-        "rate_slow": "-12%",
+        "rate_slow": "-15%",
         "pitch": "+0Hz",
     },
     "Children": {
         "default_speed": "Slow",
         "direction": "Speak in a warm, friendly, gentle, clear style suited for children.",
-        "rate_normal": "-8%",
-        "rate_slow": "-20%",
-        "pitch": "+4Hz",
+        "rate_normal": "-12%",
+        "rate_slow": "-25%",
+        "pitch": "+8Hz",
     },
     "General": {
         "default_speed": "Normal",
@@ -424,7 +424,7 @@ def synthesize_voiceover(
             audio_data = _run_edge_tts_sync(spoken_text, edge_voice, rate_str, pitch_str)
             if audio_data:
                 note = f"Fallback used ({gemini_reason})" if gemini_reason else ""
-                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice})", note
+                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice} | {rate_str} | {pitch_str})", note
         except Exception as ee:
             gemini_reason = f"{gemini_reason} | Edge TTS: {ee}".strip(" |")
 
