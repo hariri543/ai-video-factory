@@ -688,4 +688,129 @@ if "view_id" in st.session_state:
 
         if gen_audio_clicked:
             text_for_audio = clean_text_for_voiceover(edited_script or "")
-            if not text_for_
+            if not text_for_audio:
+                st.warning("⚠️ Script text is empty. Add or generate text first.")
+            else:
+                try:
+                    with st.spinner("Synthesizing voiceover..."):
+                        audio_bytes, mime_type, ext, engine_used, fallback_note = synthesize_voiceover(
+                            text=text_for_audio,
+                            model_name=selected_model,
+                            voice_gender=voice_gender,
+                            speed_option=reading_speed,
+                            tone_name=voice_tone,
+                            engine_mode=engine_mode,
+                        )
+                        encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
+                        new_dur = compute_duration_info(text_for_audio)
+                        update_entry_script(current_id, text_for_audio, new_dur)
+                        update_entry_audio(current_id, encoded_audio, audio_mime=mime_type, audio_engine=engine_used)
+                        audio_b64 = encoded_audio
+                        active_mime = mime_type
+                        audio_engine = engine_used
+                        st.session_state[f"audio_ext_{current_id}"] = ext
+                    st.success(f"Engine: {engine_used} ({voice_tone} | {voice_gender} | {reading_speed}).")
+                    if fallback_note:
+                        st.caption(fallback_note)
+                except Exception as e:
+                    st.error(f"🚨 Audio Error: {str(e)}")
+
+        if audio_b64:
+            try:
+                if audio_engine:
+                    st.caption(f"Current Audio Engine: {audio_engine}")
+                audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
+                dl_ext = st.session_state.get(f"audio_ext_{current_id}", "wav" if "wav" in active_mime else "mp3")
+                st.audio(audio_bytes, format=active_mime)
+                st.download_button(
+                    label=f"⬇️ Download Audio ({dl_ext.upper()})",
+                    data=audio_bytes,
+                    file_name=f"voiceover_{current_id}.{dl_ext}",
+                    mime=active_mime,
+                    key=f"dl_audio_{current_id}",
+                )
+            except Exception:
+                st.warning("⚠️ Stored audio could not be decoded.")
+
+        st.divider()
+
+        tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
+
+        with tab1:
+            col1, col2 = st.columns(2)
+            with col1:
+                st.subheader("🔵 Pexels Results")
+                for idx, v in enumerate(v_pexels):
+                    st.video(v)
+                    st.markdown(f"[⬇️ Download Pexels {idx+1}]({v})")
+            with col2:
+                st.subheader("🟢 Pixabay Results")
+                for idx, v in enumerate(v_pixabay):
+                    st.video(v)
+                    st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
+
+        with tab2:
+            st.subheader("All Collected Assets (High Resolution View)")
+            st.write("---")
+            st.markdown("#### Pexels Clips")
+            for idx, v in enumerate(v_pexels):
+                st.video(v)
+                st.write(f"Source: Pexels Clip {idx+1}")
+
+            st.write("---")
+            st.markdown("#### Pixabay Clips")
+            for idx, v in enumerate(v_pixabay):
+                st.video(v)
+                st.write(f"Source: Pixabay Clip {idx+1}")
+
+        if st.button("Back to Generator"):
+            del st.session_state["view_id"]
+            st.rerun()
+else:
+    topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure or فرعون")
+
+    prompt_box = st.text_area(
+        "Script Prompt Template (editable — use {topic} where the topic should be inserted):",
+        value=st.session_state["prompt_template"],
+        height=140,
+    )
+    st.session_state["prompt_template"] = prompt_box
+
+    if st.button("Generate & Compare Assets"):
+        if not GOOGLE_API_KEY:
+            st.error("❌ Google API Key is missing.")
+        elif not topic:
+            st.warning("⚠️ Please enter a topic.")
+        else:
+            status_msg = st.empty()
+            progress_bar = st.progress(0)
+            try:
+                status_msg.info("⏳ Step 1: Brainstorming Clean Voiceover Script...")
+                progress_bar.progress(20)
+                final_prompt = build_prompt_from_template(prompt_box, topic)
+                script = generate_gemini_script(
+                    api_key=GOOGLE_API_KEY,
+                    model_name=selected_model,
+                    prompt_text=final_prompt,
+                )
+
+                duration_text = compute_duration_info(script)
+                word_count = len(script.split())
+                est_seconds = max(5, math.ceil(word_count / 2.5))
+                needed_clips = min(max(6, math.ceil(est_seconds / 4)), 10)
+
+                status_msg.info("🔍 Step 2 & 3: Fetching clips from Pexels and Pixabay...")
+                progress_bar.progress(65)
+                v_pexels, v_pixabay = fetch_media_clips(topic, needed_clips)
+
+                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3", audio_engine="")
+                st.session_state["view_id"] = new_id
+                progress_bar.progress(100)
+                st.success("✨ Generation Complete!")
+                time.sleep(1)
+                st.rerun()
+
+            except Exception as e:
+                st.error(f"🚨 Error: {str(e)}")
+            finally:
+                progress_bar.empty()
