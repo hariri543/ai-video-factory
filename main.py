@@ -13,7 +13,7 @@ from gtts import gTTS
 
 load_dotenv()
 
-APP_VERSION = "V7"
+APP_VERSION = "V8"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -282,6 +282,33 @@ def fetch_media_clips(topic_text: str, needed_clips: int):
     return v_pexels, v_pixabay
 
 
+def on_clean_script_click(entry_id: int, editor_key: str):
+    current_val = st.session_state.get(editor_key, "")
+    cleaned_now = clean_text_for_voiceover(current_val)
+    st.session_state[editor_key] = cleaned_now
+    new_dur = compute_duration_info(cleaned_now)
+    update_entry_script(entry_id, cleaned_now, new_dur)
+
+
+def on_regenerate_script_click(entry_id: int, editor_key: str, topic_text: str, model_name: str, prompt_tpl: str):
+    if not GOOGLE_API_KEY:
+        st.session_state[f"script_status_err_{entry_id}"] = "Google API Key is missing."
+        return
+    try:
+        final_prompt = build_prompt_from_template(prompt_tpl, topic_text)
+        fresh_script = generate_gemini_script(
+            api_key=GOOGLE_API_KEY,
+            model_name=model_name,
+            prompt_text=final_prompt,
+        )
+        new_dur = compute_duration_info(fresh_script)
+        update_entry_script(entry_id, fresh_script, new_dur)
+        st.session_state[editor_key] = fresh_script
+        st.session_state[f"script_status_ok_{entry_id}"] = "New clean script generated."
+    except Exception as e:
+        st.session_state[f"script_status_err_{entry_id}"] = str(e)
+
+
 init_db()
 
 if "prompt_template" not in st.session_state:
@@ -334,41 +361,35 @@ if "view_id" in st.session_state:
             key=editor_key,
         )
 
+        ok_msg = st.session_state.pop(f"script_status_ok_{current_id}", None)
+        err_msg = st.session_state.pop(f"script_status_err_{current_id}", None)
+        if ok_msg:
+            st.success(ok_msg)
+        if err_msg:
+            st.error(f"🚨 Error: {err_msg}")
+
         col_act1, col_act2, col_act3, col_act4 = st.columns(4)
         with col_act1:
             if st.button("💾 Save Script Changes", key=f"save_script_{current_id}"):
                 new_dur = compute_duration_info(edited_script)
                 update_entry_script(current_id, edited_script, new_dur)
                 st.success("Script saved. You can now generate or update the audio.")
-                st.rerun()
 
         with col_act2:
-            if st.button("🧹 Strip Stars & Symbols", key=f"clean_script_{current_id}"):
-                cleaned_now = clean_text_for_voiceover(edited_script)
-                st.session_state[editor_key] = cleaned_now
-                new_dur = compute_duration_info(cleaned_now)
-                update_entry_script(current_id, cleaned_now, new_dur)
-                st.rerun()
+            st.button(
+                "🧹 Strip Stars & Symbols",
+                key=f"clean_script_{current_id}",
+                on_click=on_clean_script_click,
+                args=(current_id, editor_key),
+            )
 
         with col_act3:
-            if st.button("🔄 Regenerate Script", key=f"regen_script_{current_id}"):
-                if not GOOGLE_API_KEY:
-                    st.error("❌ Google API Key is missing.")
-                else:
-                    try:
-                        final_prompt = build_prompt_from_template(st.session_state["prompt_template"], topic)
-                        fresh_script = generate_gemini_script(
-                            api_key=GOOGLE_API_KEY,
-                            model_name=selected_model,
-                            prompt_text=final_prompt,
-                        )
-                        new_dur = compute_duration_info(fresh_script)
-                        update_entry_script(current_id, fresh_script, new_dur)
-                        st.session_state[editor_key] = fresh_script
-                        st.success("New clean script generated.")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"🚨 Error: {str(e)}")
+            st.button(
+                "🔄 Regenerate Script",
+                key=f"regen_script_{current_id}",
+                on_click=on_regenerate_script_click,
+                args=(current_id, editor_key, topic, selected_model, st.session_state["prompt_template"]),
+            )
 
         with col_act4:
             if st.button("✍️ Change Prompt & Search", key=f"change_prompt_go_{current_id}"):
@@ -417,7 +438,6 @@ if "view_id" in st.session_state:
                         new_dur = compute_duration_info(text_for_audio)
                         update_entry_script(current_id, text_for_audio, new_dur)
                         update_entry_audio(current_id, encoded_audio)
-                        st.session_state[editor_key] = text_for_audio
                         audio_b64 = encoded_audio
                     st.success(f"Audio ready ({voice_tone} | {voice_gender} | {reading_speed}).")
                 except Exception as e:
