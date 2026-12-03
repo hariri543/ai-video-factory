@@ -16,7 +16,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V12"
+APP_VERSION = "V13"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -36,16 +36,15 @@ PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.
 
 MODEL_CATALOG = {
     "Google Gemini": [
-        "gemini-3.8-flash",
         "gemini-2.5-flash",
+        "gemini-3.8-flash",
         "gemini-2.5-pro",
     ],
 }
 
 GEMINI_AUDIO_MODELS = [
-    "gemini-3.8-flash",
     "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.8-flash",
 ]
 
 GEMINI_VOICE_MAP = {
@@ -347,6 +346,7 @@ def synthesize_gemini_audio(
             continue
 
         candidates = data.get("candidates") or []
+        finish_reason = candidates[0].get("finishReason", "") if candidates else ""
         parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
         for part in parts:
             inline_data = part.get("inlineData") or part.get("inline_data")
@@ -360,7 +360,7 @@ def synthesize_gemini_audio(
                 ext = "mp3" if "mp3" in mime_type or "mpeg" in mime_type else "wav"
                 return raw_bytes, mime_type, ext, voice_name
 
-        last_err = f"Gemini ({m_name}) returned no inline audio part."
+        last_err = f"Gemini ({m_name}) returned no inline audio part (finishReason={finish_reason or 'unknown'})."
 
     raise Exception(last_err or "Gemini audio generation failed.")
 
@@ -386,19 +386,47 @@ def _run_edge_tts_sync(text: str, voice_name: str, rate_str: str, pitch_str: str
             loop.close()
 
 
+def synthesize_edge_audio(spoken_text: str, voice_gender: str, speed_option: str, tone_name: str):
+    lang_code = detect_tts_lang(spoken_text)
+    tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
+    rate_str = tone_cfg["rate_slow"] if speed_option == "Slow" else tone_cfg["rate_normal"]
+    pitch_str = tone_cfg["pitch"]
+    edge_voice = EDGE_VOICE_CATALOG.get(lang_code, EDGE_VOICE_CATALOG["en"]).get(voice_gender, {}).get(tone_name)
+
+    if not edge_voice:
+        raise Exception("No Edge TTS voice mapped for selection.")
+
+    audio_data = _run_edge_tts_sync(spoken_text, edge_voice, rate_str, pitch_str)
+    if not audio_data:
+        raise Exception("Edge TTS returned empty audio.")
+    return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice} | {rate_str} | {pitch_str})"
+
+
 def synthesize_voiceover(
     text: str,
     model_name: str,
     voice_gender: str = "Female",
     speed_option: str = "Normal",
     tone_name: str = "Documentary",
+    engine_mode: str = "Auto (Gemini -> Edge TTS)",
 ):
     spoken_text = clean_text_for_voiceover(text)
     if not spoken_text:
         raise ValueError("Script text is empty after cleaning.")
 
+    if engine_mode == "Gemini Audio Only":
+        audio_bytes, mime_type, ext, g_voice = synthesize_gemini_audio(
+            api_key=GOOGLE_API_KEY,
+            model_name=model_name,
+            spoken_text=spoken_text,
+            voice_gender=voice_gender,
+            speed_option=speed_option,
+            tone_name=tone_name,
+        )
+        return audio_bytes, mime_type, ext, f"Gemini Audio ({g_voice})", ""
+
     gemini_reason = ""
-    if GOOGLE_API_KEY:
+    if engine_mode == "Auto (Gemini -> Edge TTS)" and GOOGLE_API_KEY:
         try:
             audio_bytes, mime_type, ext, g_voice = synthesize_gemini_audio(
                 api_key=GOOGLE_API_KEY,
@@ -413,21 +441,19 @@ def synthesize_voiceover(
         except Exception as e:
             gemini_reason = str(e)
 
+    try:
+        audio_data, mime_type, ext, edge_label = synthesize_edge_audio(
+            spoken_text=spoken_text,
+            voice_gender=voice_gender,
+            speed_option=speed_option,
+            tone_name=tone_name,
+        )
+        note = f"Fallback used ({gemini_reason})" if gemini_reason else ""
+        return audio_data, mime_type, ext, edge_label, note
+    except Exception as ee:
+        gemini_reason = f"{gemini_reason} | Edge TTS: {ee}".strip(" |")
+
     lang_code = detect_tts_lang(spoken_text)
-    tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
-    rate_str = tone_cfg["rate_slow"] if speed_option == "Slow" else tone_cfg["rate_normal"]
-    pitch_str = tone_cfg["pitch"]
-    edge_voice = EDGE_VOICE_CATALOG.get(lang_code, EDGE_VOICE_CATALOG["en"]).get(voice_gender, {}).get(tone_name)
-
-    if edge_voice:
-        try:
-            audio_data = _run_edge_tts_sync(spoken_text, edge_voice, rate_str, pitch_str)
-            if audio_data:
-                note = f"Fallback used ({gemini_reason})" if gemini_reason else ""
-                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice} | {rate_str} | {pitch_str})", note
-        except Exception as ee:
-            gemini_reason = f"{gemini_reason} | Edge TTS: {ee}".strip(" |")
-
     buf = io.BytesIO()
     tts = gTTS(text=spoken_text, lang=lang_code, slow=(speed_option == "Slow"))
     tts.write_to_fp(buf)
@@ -632,7 +658,7 @@ if "view_id" in st.session_state:
         st.divider()
 
         st.subheader("🎙️ Voiceover Studio (Generate & Re-generate Audio)")
-        v_col1, v_col2, v_col3, v_col4 = st.columns(4)
+        v_col1, v_col2, v_col3, v_col4, v_col5 = st.columns(5)
         with v_col1:
             voice_tone = st.selectbox(
                 "Voiceover Tone:",
@@ -648,6 +674,12 @@ if "view_id" in st.session_state:
                 st.session_state[speed_key] = default_spd
             reading_speed = st.selectbox("Reading Speed:", ["Normal", "Slow"], key=speed_key)
         with v_col4:
+            engine_mode = st.selectbox(
+                "Audio Engine Mode:",
+                ["Auto (Gemini -> Edge TTS)", "Edge TTS (Fast Neural)", "Gemini Audio Only"],
+                key=f"engine_mode_{current_id}",
+            )
+        with v_col5:
             st.write("")
             st.write("")
             has_existing_audio = bool(audio_b64)
@@ -656,128 +688,4 @@ if "view_id" in st.session_state:
 
         if gen_audio_clicked:
             text_for_audio = clean_text_for_voiceover(edited_script or "")
-            if not text_for_audio:
-                st.warning("⚠️ Script text is empty. Add or generate text first.")
-            else:
-                try:
-                    with st.spinner("Synthesizing voiceover..."):
-                        audio_bytes, mime_type, ext, engine_used, fallback_note = synthesize_voiceover(
-                            text=text_for_audio,
-                            model_name=selected_model,
-                            voice_gender=voice_gender,
-                            speed_option=reading_speed,
-                            tone_name=voice_tone,
-                        )
-                        encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
-                        new_dur = compute_duration_info(text_for_audio)
-                        update_entry_script(current_id, text_for_audio, new_dur)
-                        update_entry_audio(current_id, encoded_audio, audio_mime=mime_type, audio_engine=engine_used)
-                        audio_b64 = encoded_audio
-                        active_mime = mime_type
-                        audio_engine = engine_used
-                        st.session_state[f"audio_ext_{current_id}"] = ext
-                    st.success(f"Engine: {engine_used} ({voice_tone} | {voice_gender} | {reading_speed}).")
-                    if fallback_note:
-                        st.caption(fallback_note)
-                except Exception as e:
-                    st.error(f"🚨 Audio Error: {str(e)}")
-
-        if audio_b64:
-            try:
-                if audio_engine:
-                    st.caption(f"Current Audio Engine: {audio_engine}")
-                audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
-                dl_ext = st.session_state.get(f"audio_ext_{current_id}", "wav" if "wav" in active_mime else "mp3")
-                st.audio(audio_bytes, format=active_mime)
-                st.download_button(
-                    label=f"⬇️ Download Audio ({dl_ext.upper()})",
-                    data=audio_bytes,
-                    file_name=f"voiceover_{current_id}.{dl_ext}",
-                    mime=active_mime,
-                    key=f"dl_audio_{current_id}",
-                )
-            except Exception:
-                st.warning("⚠️ Stored audio could not be decoded.")
-
-        st.divider()
-
-        tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
-
-        with tab1:
-            col1, col2 = st.columns(2)
-            with col1:
-                st.subheader("🔵 Pexels Results")
-                for idx, v in enumerate(v_pexels):
-                    st.video(v)
-                    st.markdown(f"[⬇️ Download Pexels {idx+1}]({v})")
-            with col2:
-                st.subheader("🟢 Pixabay Results")
-                for idx, v in enumerate(v_pixabay):
-                    st.video(v)
-                    st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
-
-        with tab2:
-            st.subheader("All Collected Assets (High Resolution View)")
-            st.write("---")
-            st.markdown("#### Pexels Clips")
-            for idx, v in enumerate(v_pexels):
-                st.video(v)
-                st.write(f"Source: Pexels Clip {idx+1}")
-
-            st.write("---")
-            st.markdown("#### Pixabay Clips")
-            for idx, v in enumerate(v_pixabay):
-                st.video(v)
-                st.write(f"Source: Pixabay Clip {idx+1}")
-
-        if st.button("Back to Generator"):
-            del st.session_state["view_id"]
-            st.rerun()
-else:
-    topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure or فرعون")
-
-    prompt_box = st.text_area(
-        "Script Prompt Template (editable — use {topic} where the topic should be inserted):",
-        value=st.session_state["prompt_template"],
-        height=140,
-    )
-    st.session_state["prompt_template"] = prompt_box
-
-    if st.button("Generate & Compare Assets"):
-        if not GOOGLE_API_KEY:
-            st.error("❌ Google API Key is missing.")
-        elif not topic:
-            st.warning("⚠️ Please enter a topic.")
-        else:
-            status_msg = st.empty()
-            progress_bar = st.progress(0)
-            try:
-                status_msg.info("⏳ Step 1: Brainstorming Clean Voiceover Script...")
-                progress_bar.progress(20)
-                final_prompt = build_prompt_from_template(prompt_box, topic)
-                script = generate_gemini_script(
-                    api_key=GOOGLE_API_KEY,
-                    model_name=selected_model,
-                    prompt_text=final_prompt,
-                )
-
-                duration_text = compute_duration_info(script)
-                word_count = len(script.split())
-                est_seconds = max(5, math.ceil(word_count / 2.5))
-                needed_clips = min(max(6, math.ceil(est_seconds / 4)), 10)
-
-                status_msg.info("🔍 Step 2 & 3: Fetching clips from Pexels and Pixabay...")
-                progress_bar.progress(65)
-                v_pexels, v_pixabay = fetch_media_clips(topic, needed_clips)
-
-                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3", audio_engine="")
-                st.session_state["view_id"] = new_id
-                progress_bar.progress(100)
-                st.success("✨ Generation Complete!")
-                time.sleep(1)
-                st.rerun()
-
-            except Exception as e:
-                st.error(f"🚨 Error: {str(e)}")
-            finally:
-                progress_bar.empty()
+            if not text_for_
