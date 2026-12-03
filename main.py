@@ -18,7 +18,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V15"
+APP_VERSION = "V16"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -35,6 +35,7 @@ GOOGLE_API_KEY = sanitize_ascii_key(
 )
 PEXELS_API_KEY = sanitize_ascii_key(os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", ""))
 PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", ""))
+COVERR_API_KEY = sanitize_ascii_key(os.getenv("COVERR_API_KEY") or st.secrets.get("COVERR_API_KEY", ""))
 DEFAULT_PIPER_MODEL = (
     os.getenv("PIPER_MODEL_PATH")
     or st.secrets.get("PIPER_MODEL_PATH", "")
@@ -183,10 +184,12 @@ def init_db():
     c = conn.cursor()
     c.execute(
         """CREATE TABLE IF NOT EXISTS history 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT, audio_engine TEXT)"""
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, coverr_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT, audio_engine TEXT)"""
     )
     c.execute("PRAGMA table_info(history)")
     cols = [row[1] for row in c.fetchall()]
+    if "coverr_v" not in cols:
+        c.execute("ALTER TABLE history ADD COLUMN coverr_v TEXT")
     if "audio_b64" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN audio_b64 TEXT")
     if "audio_mime" not in cols:
@@ -197,16 +200,17 @@ def init_db():
     conn.close()
 
 
-def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64="", audio_mime="audio/mp3", audio_engine=""):
+def save_to_db(topic, script, pexels_v, pixabay_v, duration, coverr_v=None, audio_b64="", audio_mime="audio/mp3", audio_engine=""):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     cursor = c.execute(
-        "INSERT INTO history (topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime, audio_engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO history (topic, script, pexels_v, pixabay_v, coverr_v, duration, audio_b64, audio_mime, audio_engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             topic,
             script,
             json.dumps(pexels_v),
             json.dumps(pixabay_v),
+            json.dumps(coverr_v or []),
             duration,
             audio_b64 or "",
             audio_mime or "audio/mp3",
@@ -254,7 +258,7 @@ def get_entry(entry_id):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
-        "SELECT topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime, audio_engine FROM history WHERE id=?",
+        "SELECT topic, script, pexels_v, pixabay_v, coverr_v, duration, audio_b64, audio_mime, audio_engine FROM history WHERE id=?",
         (entry_id,),
     )
     row = c.fetchone()
@@ -631,7 +635,8 @@ def fetch_media_clips(topic_text: str, needed_clips: int):
     if PEXELS_API_KEY:
         pex_headers = {"Authorization": PEXELS_API_KEY}
         pex_res = requests.get(
-            f"https://api.pexels.com/videos/search?query={topic_text}&per_page={needed_clips}",
+            "https://api.pexels.com/videos/search",
+            params={"query": topic_text, "per_page": needed_clips},
             headers=pex_headers,
             timeout=20,
         )
@@ -648,17 +653,47 @@ def fetch_media_clips(topic_text: str, needed_clips: int):
             "key": PIXABAY_API_KEY,
             "q": topic_text,
             "per_page": needed_clips,
-            "video_type": "film",
         }
         pix_res = requests.get("https://pixabay.com/api/videos/", params=pix_params, timeout=20)
         if pix_res.ok:
-            v_pixabay = [
-                h["videos"]["medium"]["url"]
-                for h in pix_res.json().get("hits", [])
-                if h.get("videos", {}).get("medium", {}).get("url")
-            ]
+            for h in pix_res.json().get("hits", []):
+                videos_map = h.get("videos") or {}
+                url = (
+                    (videos_map.get("medium") or {}).get("url")
+                    or (videos_map.get("large") or {}).get("url")
+                    or (videos_map.get("small") or {}).get("url")
+                    or (videos_map.get("tiny") or {}).get("url")
+                )
+                if url:
+                    v_pixabay.append(url)
+        else:
+            st.warning(f"⚠️ Pixabay API returned HTTP {pix_res.status_code}: {pix_res.text[:200]}")
 
-    return v_pexels, v_pixabay
+    v_coverr = []
+    if COVERR_API_KEY:
+        cov_params = {
+            "query": topic_text,
+            "urls": "true",
+            "page_size": needed_clips,
+            "api_key": COVERR_API_KEY,
+        }
+        cov_headers = {
+            "Authorization": f"Bearer {COVERR_API_KEY}",
+            "x-api-key": COVERR_API_KEY,
+        }
+        cov_res = requests.get("https://api.coverr.co/videos", params=cov_params, headers=cov_headers, timeout=20)
+        if cov_res.ok:
+            cov_data = cov_res.json()
+            hits = cov_data.get("hits") or cov_data.get("videos") or []
+            for item in hits:
+                urls_obj = item.get("urls") or {}
+                url = urls_obj.get("mp4") or urls_obj.get("mp4_preview") or urls_obj.get("mp4_download") or ""
+                if url:
+                    v_coverr.append(url)
+        else:
+            st.warning(f"⚠️ Coverr API returned HTTP {cov_res.status_code}: {cov_res.text[:200]}")
+
+    return v_pexels, v_pixabay, v_coverr
 
 
 def on_clean_script_click(entry_id: int, editor_key: str):
@@ -723,9 +758,10 @@ if "view_id" in st.session_state:
     current_id = st.session_state["view_id"]
     res = get_entry(current_id)
     if res:
-        topic, script, pexels_json, pixabay_json, duration_info, audio_b64, audio_mime, audio_engine = res
+        topic, script, pexels_json, pixabay_json, coverr_json, duration_info, audio_b64, audio_mime, audio_engine = res
         v_pexels = json.loads(pexels_json or "[]")
         v_pixabay = json.loads(pixabay_json or "[]")
+        v_coverr = json.loads(coverr_json or "[]")
         active_mime = audio_mime or "audio/mp3"
 
         st.info(f"Viewing Result: {topic} | Est. Duration: {duration_info}")
@@ -872,7 +908,7 @@ if "view_id" in st.session_state:
         tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
 
         with tab1:
-            col1, col2 = st.columns(2)
+            col1, col2, col3 = st.columns(3)
             with col1:
                 st.subheader("🔵 Pexels Results")
                 for idx, v in enumerate(v_pexels):
@@ -883,6 +919,11 @@ if "view_id" in st.session_state:
                 for idx, v in enumerate(v_pixabay):
                     st.video(v)
                     st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
+            with col3:
+                st.subheader("🟣 Coverr Results")
+                for idx, v in enumerate(v_coverr):
+                    st.video(v)
+                    st.markdown(f"[⬇️ Download Coverr {idx+1}]({v})")
 
         with tab2:
             st.subheader("All Collected Assets (High Resolution View)")
@@ -897,6 +938,12 @@ if "view_id" in st.session_state:
             for idx, v in enumerate(v_pixabay):
                 st.video(v)
                 st.write(f"Source: Pixabay Clip {idx+1}")
+
+            st.write("---")
+            st.markdown("#### Coverr Clips")
+            for idx, v in enumerate(v_coverr):
+                st.video(v)
+                st.write(f"Source: Coverr Clip {idx+1}")
 
         if st.button("Back to Generator"):
             del st.session_state["view_id"]
@@ -934,11 +981,21 @@ else:
                 est_seconds = max(5, math.ceil(word_count / 2.5))
                 needed_clips = min(max(6, math.ceil(est_seconds / 4)), 10)
 
-                status_msg.info("🔍 Step 2 & 3: Fetching clips from Pexels and Pixabay...")
+                status_msg.info("🔍 Step 2 & 3: Fetching clips from Pexels, Pixabay, and Coverr...")
                 progress_bar.progress(65)
-                v_pexels, v_pixabay = fetch_media_clips(topic, needed_clips)
+                v_pexels, v_pixabay, v_coverr = fetch_media_clips(topic, needed_clips)
 
-                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3", audio_engine="")
+                new_id = save_to_db(
+                    topic,
+                    script,
+                    v_pexels,
+                    v_pixabay,
+                    duration_text,
+                    coverr_v=v_coverr,
+                    audio_b64="",
+                    audio_mime="audio/mp3",
+                    audio_engine="",
+                )
                 st.session_state["view_id"] = new_id
                 progress_bar.progress(100)
                 st.success("✨ Generation Complete!")
