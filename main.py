@@ -13,7 +13,7 @@ from gtts import gTTS
 
 load_dotenv()
 
-APP_VERSION = "V6"
+APP_VERSION = "V7"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -34,37 +34,36 @@ PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.
 MODEL_CATALOG = {
     "Google Gemini": [
         "gemini-2.5-flash",
-        "gemini-2.5-pro",
         "gemini-2.0-flash",
+        "gemini-2.5-pro",
     ],
 }
 
 TONE_PROFILES = {
     "Documentary": {
-        "style_note": "Write in a calm, authoritative, narrative documentary style suitable for spoken voiceover.",
         "default_speed": "Normal",
+        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
     },
     "Political": {
-        "style_note": "Write in a measured, formal, analytical political commentary style suitable for spoken broadcast.",
         "default_speed": "Normal",
+        "tld": {"en": {"Female": "ca", "Male": "com.au"}, "ar": {"Female": "ae", "Male": "com.sa"}},
     },
     "Economic": {
-        "style_note": "Write in a clear, structured, objective economic analysis style suitable for spoken narration.",
         "default_speed": "Normal",
+        "tld": {"en": {"Female": "co.in", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
     },
     "Children": {
-        "style_note": "Write in a warm, friendly, simple, engaging style for children's narration.",
         "default_speed": "Slow",
+        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
     },
     "General": {
-        "style_note": "Write in a natural, clear, conversational narration style.",
         "default_speed": "Normal",
+        "tld": {"en": {"Female": "com", "Male": "co.uk"}, "ar": {"Female": "com", "Male": "com.eg"}},
     },
 }
 
 DEFAULT_PROMPT_TEMPLATE = (
     "Write a natural spoken voiceover script about: '{topic}'.\n"
-    "Tone guidance: {tone_style}\n"
     "Strict formatting rules for voiceover:\n"
     "- Output pure spoken sentences only.\n"
     "- Do NOT use asterisks (*), markdown symbols (#, -, `), bullet points, emojis, stage directions like [Scene 1] or (Pause), or labels like Narrator:.\n"
@@ -76,12 +75,10 @@ def clean_text_for_voiceover(text: str) -> str:
     if not text:
         return ""
     cleaned = text
-    # إزالة النجوم والرموز الزخرفية والوسوم الأقواسية الخاصة بالإخراج
     cleaned = re.sub(r"[\*\#\~\_\`\•\▶\▸\►]+", " ", cleaned)
     cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
     cleaned = re.sub(r"\([^\)]*\)", " ", cleaned)
     cleaned = re.sub(r"(?im)^(narrator|voiceover|speaker|scene\s*\d*|المعلق|المتحدث|المشهد\s*\d*)\s*:\s*", "", cleaned)
-    # توحيد المسافات والأسطر الفارغة بشكل نظيف للقراءة
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
     lines = [line for line in lines if line]
     return "\n\n".join(lines).strip()
@@ -162,25 +159,13 @@ def compute_duration_info(script_text: str) -> str:
     return f"~{est_seconds}s ({needed_clips} clips/source)"
 
 
-def build_prompt_from_template(template_text: str, topic_text: str, tone_name: str = "Documentary") -> str:
+def build_prompt_from_template(template_text: str, topic_text: str) -> str:
     tpl = (template_text or "").strip() or DEFAULT_PROMPT_TEMPLATE
     topic_clean = (topic_text or "").strip()
-    tone_info = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
-    style_note = tone_info["style_note"]
-
-    rendered = tpl
-    if "{topic}" in rendered:
-        rendered = rendered.replace("{topic}", topic_clean)
+    if "{topic}" in tpl:
+        rendered = tpl.replace("{topic}", topic_clean)
     else:
-        rendered = f"{rendered}\n\nTopic: {topic_clean}"
-
-    if "{tone}" in rendered:
-        rendered = rendered.replace("{tone}", tone_name)
-    if "{tone_style}" in rendered:
-        rendered = rendered.replace("{tone_style}", style_note)
-    else:
-        rendered = f"{rendered}\nVoiceover Tone ({tone_name}): {style_note}"
-
+        rendered = f"{tpl}\n\nTopic: {topic_clean}"
     return (
         f"{rendered}\n\n"
         f"Language enforcement: Write strictly in the same language as the topic '{topic_clean}'. "
@@ -209,26 +194,8 @@ def synthesize_tts_mp3(
 
     lang_code = detect_tts_lang(spoken_text)
     slow_flag = speed_option == "Slow"
-
-    tld_by_tone_and_gender = {
-        ("en", "Female", "Documentary"): "com",
-        ("en", "Male", "Documentary"): "co.uk",
-        ("en", "Female", "Political"): "ca",
-        ("en", "Male", "Political"): "com.au",
-        ("en", "Female", "Economic"): "co.in",
-        ("en", "Male", "Economic"): "co.uk",
-        ("en", "Female", "Children"): "com",
-        ("en", "Male", "Children"): "co.uk",
-        ("ar", "Female", "Documentary"): "com",
-        ("ar", "Male", "Documentary"): "com.eg",
-        ("ar", "Female", "Political"): "ae",
-        ("ar", "Male", "Political"): "com.sa",
-        ("ar", "Female", "Economic"): "com",
-        ("ar", "Male", "Economic"): "com.eg",
-        ("ar", "Female", "Children"): "com",
-        ("ar", "Male", "Children"): "com.eg",
-    }
-    tld_choice = tld_by_tone_and_gender.get((lang_code, voice_gender, tone_name), "com")
+    tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
+    tld_choice = tone_cfg["tld"].get(lang_code, {}).get(voice_gender, "com")
 
     buf = io.BytesIO()
     tts = gTTS(text=spoken_text, lang=lang_code, tld=tld_choice, slow=slow_flag)
@@ -237,7 +204,7 @@ def synthesize_tts_mp3(
     return buf.read()
 
 
-def generate_gemini_script(api_key: str, model_name: str, prompt_text: str) -> str:
+def generate_gemini_script(api_key: str, model_name: str, prompt_text: str, retries: int = 2) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     payload = {
         "contents": [
@@ -250,25 +217,34 @@ def generate_gemini_script(api_key: str, model_name: str, prompt_text: str) -> s
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    response = requests.post(url, json=payload, headers=headers, timeout=30)
-    try:
-        data = response.json()
-    except ValueError:
-        raise Exception(f"Non-JSON response from Google (HTTP {response.status_code}): {response.text[:300]}")
 
-    if not response.ok:
-        err_msg = ""
-        if isinstance(data, dict) and isinstance(data.get("error"), dict):
-            err_msg = data["error"].get("message") or json.dumps(data["error"])
-        raise Exception(f"Google API Error (HTTP {response.status_code}): {err_msg or str(data)[:300]}")
+    last_err = None
+    for attempt in range(retries + 1):
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
+        try:
+            data = response.json()
+        except ValueError:
+            raise Exception(f"Non-JSON response from Google (HTTP {response.status_code}): {response.text[:300]}")
 
-    candidates = data.get("candidates") or []
-    parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
-    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
-    raw_script = "\n".join(texts).strip()
-    if not raw_script:
-        raise Exception(f"Google returned empty response: {str(data)[:300]}")
-    return clean_text_for_voiceover(raw_script)
+        if not response.ok:
+            err_msg = ""
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                err_msg = data["error"].get("message") or json.dumps(data["error"])
+            last_err = f"Google API Error (HTTP {response.status_code}): {err_msg or str(data)[:300]}"
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise Exception(last_err)
+
+        candidates = data.get("candidates") or []
+        parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+        raw_script = "\n".join(texts).strip()
+        if not raw_script:
+            raise Exception(f"Google returned empty response: {str(data)[:300]}")
+        return clean_text_for_voiceover(raw_script)
+
+    raise Exception(last_err or "Failed to generate script.")
 
 
 def fetch_media_clips(topic_text: str, needed_clips: int):
@@ -363,7 +339,7 @@ if "view_id" in st.session_state:
             if st.button("💾 Save Script Changes", key=f"save_script_{current_id}"):
                 new_dur = compute_duration_info(edited_script)
                 update_entry_script(current_id, edited_script, new_dur)
-                st.success("Script saved. You can now regenerate or update the audio.")
+                st.success("Script saved. You can now generate or update the audio.")
                 st.rerun()
 
         with col_act2:
@@ -380,8 +356,7 @@ if "view_id" in st.session_state:
                     st.error("❌ Google API Key is missing.")
                 else:
                     try:
-                        tone_now = st.session_state.get(f"voice_tone_{current_id}", "Documentary")
-                        final_prompt = build_prompt_from_template(st.session_state["prompt_template"], topic, tone_now)
+                        final_prompt = build_prompt_from_template(st.session_state["prompt_template"], topic)
                         fresh_script = generate_gemini_script(
                             api_key=GOOGLE_API_KEY,
                             model_name=selected_model,
@@ -497,16 +472,10 @@ if "view_id" in st.session_state:
             del st.session_state["view_id"]
             st.rerun()
 else:
-    topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure or اللغة العربية")
-
-    init_tone = st.selectbox(
-        "Voiceover Tone (matches topic style & narration):",
-        ["Documentary", "Political", "Economic", "Children", "General"],
-        key="init_voice_tone",
-    )
+    topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure or فرعون")
 
     prompt_box = st.text_area(
-        "Script Prompt Template (editable — supports {topic}, {tone}, {tone_style}):",
+        "Script Prompt Template (editable — use {topic} where the topic should be inserted):",
         value=st.session_state["prompt_template"],
         height=140,
     )
@@ -523,7 +492,7 @@ else:
             try:
                 status_msg.info("⏳ Step 1: Brainstorming Clean Voiceover Script...")
                 progress_bar.progress(20)
-                final_prompt = build_prompt_from_template(prompt_box, topic, init_tone)
+                final_prompt = build_prompt_from_template(prompt_box, topic)
                 script = generate_gemini_script(
                     api_key=GOOGLE_API_KEY,
                     model_name=selected_model,
@@ -541,7 +510,6 @@ else:
 
                 new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="")
                 st.session_state["view_id"] = new_id
-                st.session_state[f"voice_tone_{new_id}"] = init_tone
                 progress_bar.progress(100)
                 st.success("✨ Generation Complete!")
                 time.sleep(1)
