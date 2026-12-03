@@ -9,13 +9,14 @@ import time
 import math
 import base64
 import io
+import wave
 from dotenv import load_dotenv
 from gtts import gTTS
 import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V9"
+APP_VERSION = "V10"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -41,7 +42,30 @@ MODEL_CATALOG = {
     ],
 }
 
-VOICE_CATALOG = {
+GEMINI_AUDIO_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+]
+
+GEMINI_VOICE_MAP = {
+    "Female": {
+        "Documentary": "Aoede",
+        "Political": "Kore",
+        "Economic": "Leda",
+        "Children": "Zephyr",
+        "General": "Aoede",
+    },
+    "Male": {
+        "Documentary": "Charon",
+        "Political": "Fenrir",
+        "Economic": "Puck",
+        "Children": "Orus",
+        "General": "Charon",
+    },
+}
+
+EDGE_VOICE_CATALOG = {
     "ar": {
         "Female": {
             "Documentary": "ar-SA-ZariyahNeural",
@@ -77,11 +101,41 @@ VOICE_CATALOG = {
 }
 
 TONE_PROFILES = {
-    "Documentary": {"default_speed": "Normal", "rate_normal": "-5%", "rate_slow": "-18%", "pitch": "-2Hz"},
-    "Political": {"default_speed": "Normal", "rate_normal": "-3%", "rate_slow": "-15%", "pitch": "-1Hz"},
-    "Economic": {"default_speed": "Normal", "rate_normal": "+0%", "rate_slow": "-12%", "pitch": "+0Hz"},
-    "Children": {"default_speed": "Slow", "rate_normal": "-8%", "rate_slow": "-20%", "pitch": "+4Hz"},
-    "General": {"default_speed": "Normal", "rate_normal": "+0%", "rate_slow": "-15%", "pitch": "+0Hz"},
+    "Documentary": {
+        "default_speed": "Normal",
+        "direction": "Speak in a calm, authoritative, narrative documentary style.",
+        "rate_normal": "-5%",
+        "rate_slow": "-18%",
+        "pitch": "-2Hz",
+    },
+    "Political": {
+        "default_speed": "Normal",
+        "direction": "Speak in a measured, formal, analytical political broadcast style.",
+        "rate_normal": "-3%",
+        "rate_slow": "-15%",
+        "pitch": "-1Hz",
+    },
+    "Economic": {
+        "default_speed": "Normal",
+        "direction": "Speak in a clear, structured, objective economic commentary style.",
+        "rate_normal": "+0%",
+        "rate_slow": "-12%",
+        "pitch": "+0Hz",
+    },
+    "Children": {
+        "default_speed": "Slow",
+        "direction": "Speak in a warm, friendly, gentle, clear style suited for children.",
+        "rate_normal": "-8%",
+        "rate_slow": "-20%",
+        "pitch": "+4Hz",
+    },
+    "General": {
+        "default_speed": "Normal",
+        "direction": "Speak in a natural, clear, conversational narration style.",
+        "rate_normal": "+0%",
+        "rate_slow": "-15%",
+        "pitch": "+0Hz",
+    },
 }
 
 DEFAULT_PROMPT_TEMPLATE = (
@@ -111,22 +165,24 @@ def init_db():
     c = conn.cursor()
     c.execute(
         """CREATE TABLE IF NOT EXISTS history 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, duration TEXT, audio_b64 TEXT)"""
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT)"""
     )
     c.execute("PRAGMA table_info(history)")
     cols = [row[1] for row in c.fetchall()]
     if "audio_b64" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN audio_b64 TEXT")
+    if "audio_mime" not in cols:
+        c.execute("ALTER TABLE history ADD COLUMN audio_mime TEXT")
     conn.commit()
     conn.close()
 
 
-def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64=""):
+def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64="", audio_mime="audio/mp3"):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     cursor = c.execute(
-        "INSERT INTO history (topic, script, pexels_v, pixabay_v, duration, audio_b64) VALUES (?, ?, ?, ?, ?, ?)",
-        (topic, script, json.dumps(pexels_v), json.dumps(pixabay_v), duration, audio_b64 or ""),
+        "INSERT INTO history (topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (topic, script, json.dumps(pexels_v), json.dumps(pixabay_v), duration, audio_b64 or "", audio_mime or "audio/mp3"),
     )
     new_id = cursor.lastrowid
     conn.commit()
@@ -145,12 +201,12 @@ def update_entry_script(entry_id, script, duration):
     conn.close()
 
 
-def update_entry_audio(entry_id, audio_b64):
+def update_entry_audio(entry_id, audio_b64, audio_mime="audio/mp3"):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
-        "UPDATE history SET audio_b64=? WHERE id=?",
-        (audio_b64 or "", entry_id),
+        "UPDATE history SET audio_b64=?, audio_mime=? WHERE id=?",
+        (audio_b64 or "", audio_mime or "audio/mp3", entry_id),
     )
     conn.commit()
     conn.close()
@@ -168,7 +224,10 @@ def get_history():
 def get_entry(entry_id):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
-    c.execute("SELECT topic, script, pexels_v, pixabay_v, duration, audio_b64 FROM history WHERE id=?", (entry_id,))
+    c.execute(
+        "SELECT topic, script, pexels_v, pixabay_v, duration, audio_b64, audio_mime FROM history WHERE id=?",
+        (entry_id,),
+    )
     row = c.fetchone()
     conn.close()
     return row
@@ -204,6 +263,97 @@ def detect_tts_lang(text: str) -> str:
     return "en"
 
 
+def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    buf.seek(0)
+    return buf.read()
+
+
+def synthesize_gemini_audio(
+    api_key: str,
+    model_name: str,
+    spoken_text: str,
+    voice_gender: str = "Female",
+    speed_option: str = "Normal",
+    tone_name: str = "Documentary",
+):
+    if not api_key:
+        raise ValueError("Google API Key is missing.")
+
+    tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
+    voice_name = GEMINI_VOICE_MAP.get(voice_gender, GEMINI_VOICE_MAP["Female"]).get(tone_name, "Aoede")
+    pace_note = "Read slowly and deliberately." if speed_option == "Slow" else "Read at a steady, natural pace."
+
+    prompt_payload = (
+        f"{tone_cfg['direction']} {pace_note}\n"
+        f"Read the following script aloud naturally without adding intro or outro remarks:\n\n"
+        f"{spoken_text}"
+    )
+
+    candidate_models = [model_name] + [m for m in GEMINI_AUDIO_MODELS if m != model_name]
+    last_err = None
+
+    for m_name in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [{"text": prompt_payload}],
+                }
+            ],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": voice_name,
+                        }
+                    }
+                },
+            },
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
+        resp = requests.post(url, json=payload, headers=headers, timeout=45)
+        try:
+            data = resp.json()
+        except ValueError:
+            last_err = f"Non-JSON response from Gemini audio ({m_name}): HTTP {resp.status_code}"
+            continue
+
+        if not resp.ok:
+            err_msg = ""
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                err_msg = data["error"].get("message") or json.dumps(data["error"])
+            last_err = f"Gemini Audio ({m_name}) HTTP {resp.status_code}: {err_msg}"
+            continue
+
+        candidates = data.get("candidates") or []
+        parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
+        for part in parts:
+            inline_data = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline_data, dict) and inline_data.get("data"):
+                raw_b64 = inline_data["data"]
+                mime_type = (inline_data.get("mimeType") or inline_data.get("mime_type") or "audio/wav").lower()
+                raw_bytes = base64.b64decode(raw_b64)
+                if "pcm" in mime_type or "l16" in mime_type or mime_type == "audio/raw":
+                    wav_bytes = _pcm_to_wav_bytes(raw_bytes, sample_rate=24000, channels=1, sample_width=2)
+                    return wav_bytes, "audio/wav", "wav"
+                ext = "mp3" if "mp3" in mime_type or "mpeg" in mime_type else "wav"
+                return raw_bytes, mime_type, ext
+
+        last_err = f"Gemini ({m_name}) returned no inline audio part."
+
+    raise Exception(last_err or "Gemini audio generation failed.")
+
+
 async def _edge_synthesize_async(text: str, voice_name: str, rate_str: str, pitch_str: str) -> bytes:
     communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str, pitch=pitch_str)
     buf = io.BytesIO()
@@ -225,36 +375,55 @@ def _run_edge_tts_sync(text: str, voice_name: str, rate_str: str, pitch_str: str
             loop.close()
 
 
-def synthesize_tts_mp3(
+def synthesize_voiceover(
     text: str,
+    model_name: str,
     voice_gender: str = "Female",
     speed_option: str = "Normal",
     tone_name: str = "Documentary",
-) -> bytes:
+):
     spoken_text = clean_text_for_voiceover(text)
     if not spoken_text:
         raise ValueError("Script text is empty after cleaning.")
 
+    # 1) المحاولة الأساسية عبر إخراج الصوت من Gemini بنفس مفتاح GOOGLE_API_KEY
+    if GOOGLE_API_KEY:
+        try:
+            audio_bytes, mime_type, ext = synthesize_gemini_audio(
+                api_key=GOOGLE_API_KEY,
+                model_name=model_name,
+                spoken_text=spoken_text,
+                voice_gender=voice_gender,
+                speed_option=speed_option,
+                tone_name=tone_name,
+            )
+            if audio_bytes:
+                voice_label = GEMINI_VOICE_MAP.get(voice_gender, {}).get(tone_name, "Gemini")
+                return audio_bytes, mime_type, ext, f"Gemini Audio ({voice_label})"
+        except Exception:
+            pass
+
+    # 2) احتياط عبر Edge TTS
     lang_code = detect_tts_lang(spoken_text)
     tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
     rate_str = tone_cfg["rate_slow"] if speed_option == "Slow" else tone_cfg["rate_normal"]
     pitch_str = tone_cfg["pitch"]
-    voice_name = VOICE_CATALOG.get(lang_code, VOICE_CATALOG["en"]).get(voice_gender, {}).get(tone_name)
+    edge_voice = EDGE_VOICE_CATALOG.get(lang_code, EDGE_VOICE_CATALOG["en"]).get(voice_gender, {}).get(tone_name)
 
-    if voice_name:
+    if edge_voice:
         try:
-            audio_data = _run_edge_tts_sync(spoken_text, voice_name, rate_str, pitch_str)
+            audio_data = _run_edge_tts_sync(spoken_text, edge_voice, rate_str, pitch_str)
             if audio_data:
-                return audio_data
+                return audio_data, "audio/mp3", "mp3", f"Edge TTS ({edge_voice})"
         except Exception:
             pass
 
-    # احتياط تلقائي عبر gTTS إذا تعذّر الاتصال بخدمة Edge الصوتية
+    # 3) احتياط أخير عبر gTTS
     buf = io.BytesIO()
     tts = gTTS(text=spoken_text, lang=lang_code, slow=(speed_option == "Slow"))
     tts.write_to_fp(buf)
     buf.seek(0)
-    return buf.read()
+    return buf.read(), "audio/mp3", "mp3", "gTTS Fallback"
 
 
 def generate_gemini_script(api_key: str, model_name: str, prompt_text: str, retries: int = 2) -> str:
@@ -397,9 +566,10 @@ if "view_id" in st.session_state:
     current_id = st.session_state["view_id"]
     res = get_entry(current_id)
     if res:
-        topic, script, pexels_json, pixabay_json, duration_info, audio_b64 = res
+        topic, script, pexels_json, pixabay_json, duration_info, audio_b64, audio_mime = res
         v_pexels = json.loads(pexels_json or "[]")
         v_pixabay = json.loads(pixabay_json or "[]")
+        active_mime = audio_mime or "audio/mp3"
 
         st.info(f"Viewing Result: {topic} | Est. Duration: {duration_info}")
 
@@ -480,31 +650,35 @@ if "view_id" in st.session_state:
                 st.warning("⚠️ Script text is empty. Add or generate text first.")
             else:
                 try:
-                    with st.spinner("Synthesizing natural voiceover..."):
-                        mp3_bytes = synthesize_tts_mp3(
+                    with st.spinner("Synthesizing voiceover..."):
+                        audio_bytes, mime_type, ext, engine_used = synthesize_voiceover(
                             text=text_for_audio,
+                            model_name=selected_model,
                             voice_gender=voice_gender,
                             speed_option=reading_speed,
                             tone_name=voice_tone,
                         )
-                        encoded_audio = base64.b64encode(mp3_bytes).decode("ascii")
+                        encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
                         new_dur = compute_duration_info(text_for_audio)
                         update_entry_script(current_id, text_for_audio, new_dur)
-                        update_entry_audio(current_id, encoded_audio)
+                        update_entry_audio(current_id, encoded_audio, audio_mime=mime_type)
                         audio_b64 = encoded_audio
-                    st.success(f"Audio ready ({voice_tone} | {voice_gender} | {reading_speed}).")
+                        active_mime = mime_type
+                        st.session_state[f"audio_ext_{current_id}"] = ext
+                    st.success(f"Audio ready via {engine_used} ({voice_tone} | {voice_gender} | {reading_speed}).")
                 except Exception as e:
                     st.error(f"🚨 Audio Error: {str(e)}")
 
         if audio_b64:
             try:
                 audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
-                st.audio(audio_bytes, format="audio/mp3")
+                dl_ext = st.session_state.get(f"audio_ext_{current_id}", "wav" if "wav" in active_mime else "mp3")
+                st.audio(audio_bytes, format=active_mime)
                 st.download_button(
-                    label="⬇️ Download Audio (MP3)",
+                    label=f"⬇️ Download Audio ({dl_ext.upper()})",
                     data=audio_bytes,
-                    file_name=f"voiceover_{current_id}.mp3",
-                    mime="audio/mpeg",
+                    file_name=f"voiceover_{current_id}.{dl_ext}",
+                    mime=active_mime,
                     key=f"dl_audio_{current_id}",
                 )
             except Exception:
@@ -581,7 +755,7 @@ else:
                 progress_bar.progress(65)
                 v_pexels, v_pixabay = fetch_media_clips(topic, needed_clips)
 
-                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="")
+                new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="", audio_mime="audio/mp3")
                 st.session_state["view_id"] = new_id
                 progress_bar.progress(100)
                 st.success("✨ Generation Complete!")
