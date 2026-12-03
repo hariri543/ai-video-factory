@@ -19,7 +19,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V20"
+APP_VERSION = "V21"
 
 FORMAT_PROFILES = {
     "TikTok (9:16 Vertical)": {
@@ -772,18 +772,38 @@ def _clip_vert_key(entry_id: int, clip_id: str) -> str:
     return f"clip_sel_{entry_id}_{clip_id}_vert"
 
 
-def _clip_start_key(entry_id: int, clip_id: str) -> str:
-    return f"clip_start_{entry_id}_{clip_id}"
+def _clip_start_master_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_start_master_{entry_id}_{clip_id}"
 
 
-def _clip_end_key(entry_id: int, clip_id: str) -> str:
-    return f"clip_end_{entry_id}_{clip_id}"
+def _clip_start_key(entry_id: int, clip_id: str, tab_tag: str) -> str:
+    return f"clip_start_{entry_id}_{clip_id}_{tab_tag}"
+
+
+def _clip_end_master_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_end_master_{entry_id}_{clip_id}"
+
+
+def _clip_end_key(entry_id: int, clip_id: str, tab_tag: str) -> str:
+    return f"clip_end_{entry_id}_{clip_id}_{tab_tag}"
 
 
 def _sync_clip_toggle(entry_id: int, clip_id: str, src_key: str, dst_key: str):
     val = bool(st.session_state.get(src_key, False))
     st.session_state[dst_key] = val
     st.session_state[_clip_master_key(entry_id, clip_id)] = val
+
+
+def _sync_start_sec(entry_id: int, clip_id: str, src_key: str, dst_key: str):
+    val = max(0.0, float(st.session_state.get(src_key, 0.0) or 0.0))
+    st.session_state[dst_key] = val
+    st.session_state[_clip_start_master_key(entry_id, clip_id)] = val
+
+
+def _sync_end_sec(entry_id: int, clip_id: str, src_key: str, dst_key: str):
+    val = max(0.0, float(st.session_state.get(src_key, 0.0) or 0.0))
+    st.session_state[dst_key] = val
+    st.session_state[_clip_end_master_key(entry_id, clip_id)] = val
 
 
 def _set_all_clips_selection(entry_id: int, catalog: list, state_val: bool):
@@ -801,8 +821,12 @@ def reset_clip_session_keys(entry_id: int, catalog: list):
             _clip_master_key(entry_id, cid),
             _clip_cmp_key(entry_id, cid),
             _clip_vert_key(entry_id, cid),
-            _clip_start_key(entry_id, cid),
-            _clip_end_key(entry_id, cid),
+            _clip_start_master_key(entry_id, cid),
+            _clip_start_key(entry_id, cid, "cmp"),
+            _clip_start_key(entry_id, cid, "vert"),
+            _clip_end_master_key(entry_id, cid),
+            _clip_end_key(entry_id, cid, "cmp"),
+            _clip_end_key(entry_id, cid, "vert"),
         ):
             st.session_state.pop(k, None)
 
@@ -823,8 +847,14 @@ def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_data:
         m_key = _clip_master_key(entry_id, cid)
         c_key = _clip_cmp_key(entry_id, cid)
         v_key = _clip_vert_key(entry_id, cid)
-        s_key = _clip_start_key(entry_id, cid)
-        e_key = _clip_end_key(entry_id, cid)
+
+        sm_key = _clip_start_master_key(entry_id, cid)
+        sc_key = _clip_start_key(entry_id, cid, "cmp")
+        sv_key = _clip_start_key(entry_id, cid, "vert")
+
+        em_key = _clip_end_master_key(entry_id, cid)
+        ec_key = _clip_end_key(entry_id, cid, "cmp")
+        ev_key = _clip_end_key(entry_id, cid, "vert")
 
         is_saved = item["url"] in saved_map
         if m_key not in st.session_state:
@@ -836,10 +866,21 @@ def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_data:
             st.session_state[v_key] = val
 
         saved_rng = saved_map.get(item["url"], {"start_sec": 0.0, "end_sec": 0.0})
-        if s_key not in st.session_state:
-            st.session_state[s_key] = float(saved_rng["start_sec"])
-        if e_key not in st.session_state:
-            st.session_state[e_key] = float(saved_rng["end_sec"])
+        if sm_key not in st.session_state:
+            st.session_state[sm_key] = float(saved_rng["start_sec"])
+        s_val = float(st.session_state[sm_key])
+        if sc_key not in st.session_state:
+            st.session_state[sc_key] = s_val
+        if sv_key not in st.session_state:
+            st.session_state[sv_key] = s_val
+
+        if em_key not in st.session_state:
+            st.session_state[em_key] = float(saved_rng["end_sec"])
+        e_val = float(st.session_state[em_key])
+        if ec_key not in st.session_state:
+            st.session_state[ec_key] = e_val
+        if ev_key not in st.session_state:
+            st.session_state[ev_key] = e_val
 
 
 def collect_selected_clips(entry_id: int, catalog: list):
@@ -853,8 +894,8 @@ def collect_selected_clips(entry_id: int, catalog: list):
             )
         )
         if val:
-            start_s = max(0.0, float(st.session_state.get(_clip_start_key(entry_id, cid), 0.0) or 0.0))
-            end_s = max(0.0, float(st.session_state.get(_clip_end_key(entry_id, cid), 0.0) or 0.0))
+            start_s = max(0.0, float(st.session_state.get(_clip_start_master_key(entry_id, cid), 0.0) or 0.0))
+            end_s = max(0.0, float(st.session_state.get(_clip_end_master_key(entry_id, cid), 0.0) or 0.0))
             selected.append(
                 {
                     **item,
@@ -1405,15 +1446,16 @@ if "view_id" in st.session_state:
                 update_entry_selected_clips(current_id, chosen_payload)
                 st.success(f"Saved {len(chosen_payload)} selected clip(s) and time ranges for render.")
 
-        if current_selected_items:
-            st.success(f"Selected for Render ({len(current_selected_items)} clip(s)):")
-            for idx_sel, s_item in enumerate(current_selected_items, start=1):
-                s_v = s_item["start_sec"]
-                e_v = s_item["end_sec"]
-                range_txt = f"{s_v:g}s -> {e_v:g}s (trim {e_v - s_v:g}s)" if e_v > 0 else f"from {s_v:g}s -> auto/end"
-                st.caption(f"{idx_sel}. [{s_item['source']} #{s_item['index']}] [{range_txt}] {s_item['url']}")
-        else:
-            st.warning("⚠️ No clips selected yet. Check the box under each clip you want to include in render.")
+        # ملخص مضغوط داخل expander حتى لا يتغير ارتفاع الصفحة أو مواضع الفيديوهات عند كل نقرة
+        with st.expander(f"📋 Selected Clips Summary ({len(current_selected_items)} selected)", expanded=False):
+            if current_selected_items:
+                for idx_sel, s_item in enumerate(current_selected_items, start=1):
+                    s_v = s_item["start_sec"]
+                    e_v = s_item["end_sec"]
+                    range_txt = f"{s_v:g}s -> {e_v:g}s (trim {e_v - s_v:g}s)" if e_v > 0 else f"from {s_v:g}s -> auto/end"
+                    st.write(f"{idx_sel}. **[{s_item['source']} #{s_item['index']}]** ({range_txt}) — `{s_item['url']}`")
+            else:
+                st.write("No clips selected yet. Check the box under each clip you want to include in render.")
 
         r_col1, r_col2, r_col3 = st.columns(3)
         with r_col1:
@@ -1486,28 +1528,38 @@ if "view_id" in st.session_state:
             )
 
         def _render_clip_card_controls(cid: str, label_prefix: str, tab_tag: str):
+            other_tag = "vert" if tab_tag == "cmp" else "cmp"
             toggle_key = _clip_cmp_key(current_id, cid) if tab_tag == "cmp" else _clip_vert_key(current_id, cid)
-            other_key = _clip_vert_key(current_id, cid) if tab_tag == "cmp" else _clip_cmp_key(current_id, cid)
+            other_toggle_key = _clip_vert_key(current_id, cid) if tab_tag == "cmp" else _clip_cmp_key(current_id, cid)
+
             st.checkbox(
                 f"Include {label_prefix} in render",
                 key=toggle_key,
                 on_change=_sync_clip_toggle,
-                args=(current_id, cid, toggle_key, other_key),
+                args=(current_id, cid, toggle_key, other_toggle_key),
             )
             t_col1, t_col2 = st.columns(2)
             with t_col1:
+                s_key = _clip_start_key(current_id, cid, tab_tag)
+                s_other = _clip_start_key(current_id, cid, other_tag)
                 st.number_input(
                     "Start Sec (0 = start)",
                     min_value=0.0,
                     step=0.5,
-                    key=_clip_start_key(current_id, cid),
+                    key=s_key,
+                    on_change=_sync_start_sec,
+                    args=(current_id, cid, s_key, s_other),
                 )
             with t_col2:
+                e_key = _clip_end_key(current_id, cid, tab_tag)
+                e_other = _clip_end_key(current_id, cid, other_tag)
                 st.number_input(
                     "End Sec (0 = auto)",
                     min_value=0.0,
                     step=0.5,
-                    key=_clip_end_key(current_id, cid),
+                    key=e_key,
+                    on_change=_sync_end_sec,
+                    args=(current_id, cid, e_key, e_other),
                 )
 
         tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
