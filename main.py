@@ -12,13 +12,29 @@ import math
 import base64
 import io
 import wave
+import shutil
 from dotenv import load_dotenv
 from gtts import gTTS
 import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V16"
+APP_VERSION = "V18"
+
+FORMAT_PROFILES = {
+    "TikTok (9:16 Vertical)": {
+        "key": "tiktok",
+        "width": 1080,
+        "height": 1920,
+        "suffix": "tiktok_9x16",
+    },
+    "YouTube (16:9 Horizontal)": {
+        "key": "youtube",
+        "width": 1920,
+        "height": 1080,
+        "suffix": "youtube_16x9",
+    },
+}
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -184,12 +200,14 @@ def init_db():
     c = conn.cursor()
     c.execute(
         """CREATE TABLE IF NOT EXISTS history 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, coverr_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT, audio_engine TEXT)"""
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, script TEXT, pexels_v TEXT, pixabay_v TEXT, coverr_v TEXT, selected_v TEXT, duration TEXT, audio_b64 TEXT, audio_mime TEXT, audio_engine TEXT)"""
     )
     c.execute("PRAGMA table_info(history)")
     cols = [row[1] for row in c.fetchall()]
     if "coverr_v" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN coverr_v TEXT")
+    if "selected_v" not in cols:
+        c.execute("ALTER TABLE history ADD COLUMN selected_v TEXT")
     if "audio_b64" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN audio_b64 TEXT")
     if "audio_mime" not in cols:
@@ -200,17 +218,18 @@ def init_db():
     conn.close()
 
 
-def save_to_db(topic, script, pexels_v, pixabay_v, duration, coverr_v=None, audio_b64="", audio_mime="audio/mp3", audio_engine=""):
+def save_to_db(topic, script, pexels_v, pixabay_v, duration, coverr_v=None, selected_v=None, audio_b64="", audio_mime="audio/mp3", audio_engine=""):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     cursor = c.execute(
-        "INSERT INTO history (topic, script, pexels_v, pixabay_v, coverr_v, duration, audio_b64, audio_mime, audio_engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO history (topic, script, pexels_v, pixabay_v, coverr_v, selected_v, duration, audio_b64, audio_mime, audio_engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             topic,
             script,
             json.dumps(pexels_v),
             json.dumps(pixabay_v),
             json.dumps(coverr_v or []),
+            json.dumps(selected_v or []),
             duration,
             audio_b64 or "",
             audio_mime or "audio/mp3",
@@ -229,6 +248,17 @@ def update_entry_script(entry_id, script, duration):
     c.execute(
         "UPDATE history SET script=?, duration=? WHERE id=?",
         (script, duration, entry_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_entry_selected_clips(entry_id, selected_clips):
+    conn = sqlite3.connect("history.db")
+    c = conn.cursor()
+    c.execute(
+        "UPDATE history SET selected_v=? WHERE id=?",
+        (json.dumps(selected_clips or []), entry_id),
     )
     conn.commit()
     conn.close()
@@ -258,7 +288,7 @@ def get_entry(entry_id):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
-        "SELECT topic, script, pexels_v, pixabay_v, coverr_v, duration, audio_b64, audio_mime, audio_engine FROM history WHERE id=?",
+        "SELECT topic, script, pexels_v, pixabay_v, coverr_v, selected_v, duration, audio_b64, audio_mime, audio_engine FROM history WHERE id=?",
         (entry_id,),
     )
     row = c.fetchone()
@@ -696,6 +726,240 @@ def fetch_media_clips(topic_text: str, needed_clips: int):
     return v_pexels, v_pixabay, v_coverr
 
 
+def build_all_clips_catalog(v_pexels, v_pixabay, v_coverr):
+    catalog = []
+    for idx, url in enumerate(v_pexels or []):
+        catalog.append({"id": f"pexels_{idx}", "source": "Pexels", "index": idx + 1, "url": url})
+    for idx, url in enumerate(v_pixabay or []):
+        catalog.append({"id": f"pixabay_{idx}", "source": "Pixabay", "index": idx + 1, "url": url})
+    for idx, url in enumerate(v_coverr or []):
+        catalog.append({"id": f"coverr_{idx}", "source": "Coverr", "index": idx + 1, "url": url})
+    return catalog
+
+
+def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_urls: list):
+    saved_set = set(saved_selected_urls or [])
+    has_any_key = any(f"clip_sel_{entry_id}_{item['id']}" in st.session_state for item in catalog)
+    if not has_any_key:
+        for item in catalog:
+            key = f"clip_sel_{entry_id}_{item['id']}"
+            st.session_state[key] = item["url"] in saved_set
+
+
+def collect_selected_clips(entry_id: int, catalog: list):
+    selected = []
+    for item in catalog:
+        key = f"clip_sel_{entry_id}_{item['id']}"
+        if st.session_state.get(key, False):
+            selected.append(item)
+    return selected
+
+
+def get_audio_duration_seconds(audio_bytes: bytes, mime_type: str = "audio/mp3") -> float:
+    ext = ".wav" if "wav" in (mime_type or "").lower() else ".mp3"
+    if ext == ".wav":
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                if rate > 0 and frames > 0:
+                    return frames / float(rate)
+        except Exception:
+            pass
+
+    ffprobe_bin = shutil.which("ffprobe")
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_a:
+        tmp_a.write(audio_bytes)
+        audio_path = tmp_a.name
+
+    try:
+        if ffprobe_bin:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    audio_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if val > 0:
+                    return val
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-i", audio_path, "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+            if match:
+                h, m, s = int(match.group(1)), int(match.group(2)), float(match.group(3))
+                total = h * 3600 + m * 60 + s
+                if total > 0:
+                    return total
+    finally:
+        if os.path.exists(audio_path):
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
+
+    raise Exception("Could not determine voiceover duration. Ensure ffmpeg/ffprobe is installed.")
+
+
+def render_final_video(
+    selected_urls: list,
+    audio_bytes: bytes,
+    audio_mime: str,
+    target_format_label: str,
+    extra_tail_seconds: float = 1.0,
+):
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise Exception("ffmpeg is not installed in this environment. Add 'ffmpeg' to packages.txt on Streamlit Cloud.")
+
+    if not selected_urls:
+        raise ValueError("Please select at least one video clip for rendering.")
+
+    if not audio_bytes:
+        raise ValueError("Please generate or re-generate the voiceover audio before rendering.")
+
+    fmt_cfg = FORMAT_PROFILES.get(target_format_label, FORMAT_PROFILES["TikTok (9:16 Vertical)"])
+    width = fmt_cfg["width"]
+    height = fmt_cfg["height"]
+
+    audio_dur = get_audio_duration_seconds(audio_bytes, audio_mime)
+    total_video_dur = max(1.0, audio_dur + float(extra_tail_seconds))
+    per_clip_dur = max(0.5, total_video_dur / float(len(selected_urls)))
+
+    work_dir = tempfile.mkdtemp(prefix="aivf_render_")
+    try:
+        audio_ext = ".wav" if "wav" in (audio_mime or "").lower() else ".mp3"
+        audio_path = os.path.join(work_dir, f"voiceover{audio_ext}")
+        with open(audio_path, "wb") as af:
+            af.write(audio_bytes)
+
+        norm_clips = []
+        for idx, clip_url in enumerate(selected_urls):
+            raw_clip_path = os.path.join(work_dir, f"raw_{idx}.mp4")
+            norm_clip_path = os.path.join(work_dir, f"norm_{idx}.mp4")
+
+            r = requests.get(clip_url, stream=True, timeout=45)
+            r.raise_for_status()
+            with open(raw_clip_path, "wb") as cf:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        cf.write(chunk)
+
+            vf_chain = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},fps=30,format=yuv420p"
+            )
+            cmd_norm = [
+                ffmpeg_bin,
+                "-y",
+                "-stream_loop",
+                "-1",
+                "-i",
+                raw_clip_path,
+                "-t",
+                f"{per_clip_dur:.3f}",
+                "-vf",
+                vf_chain,
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                norm_clip_path,
+            ]
+            proc_n = subprocess.run(cmd_norm, capture_output=True, text=True, timeout=120)
+            if proc_n.returncode != 0 or not os.path.isfile(norm_clip_path):
+                raise Exception(f"Failed normalizing clip #{idx + 1}: {(proc_n.stderr or '')[-300:]}")
+            norm_clips.append(norm_clip_path)
+
+        concat_list_path = os.path.join(work_dir, "clips.txt")
+        with open(concat_list_path, "w", encoding="utf-8") as lf:
+            for p in norm_clips:
+                safe_p = p.replace("'", "'\\''")
+                lf.write(f"file '{safe_p}'\n")
+
+        concat_video_path = os.path.join(work_dir, "concat_video.mp4")
+        cmd_concat = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concat_list_path,
+            "-t",
+            f"{total_video_dur:.3f}",
+            "-c:v",
+            "copy",
+            concat_video_path,
+        ]
+        proc_c = subprocess.run(cmd_concat, capture_output=True, text=True, timeout=120)
+        if proc_c.returncode != 0 or not os.path.isfile(concat_video_path):
+            raise Exception(f"Failed concatenating clips: {(proc_c.stderr or '')[-300:]}")
+
+        final_out_path = os.path.join(work_dir, f"final_{fmt_cfg['suffix']}.mp4")
+        cmd_mux = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            concat_video_path,
+            "-i",
+            audio_path,
+            "-t",
+            f"{total_video_dur:.3f}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            final_out_path,
+        ]
+        proc_m = subprocess.run(cmd_mux, capture_output=True, text=True, timeout=120)
+        if proc_m.returncode != 0 or not os.path.isfile(final_out_path):
+            raise Exception(f"Failed muxing audio and video: {(proc_m.stderr or '')[-300:]}")
+
+        with open(final_out_path, "rb") as out_f:
+            mp4_bytes = out_f.read()
+
+        meta = {
+            "audio_duration": round(audio_dur, 2),
+            "total_duration": round(total_video_dur, 2),
+            "per_clip_duration": round(per_clip_dur, 2),
+            "clips_count": len(selected_urls),
+            "resolution": f"{width}x{height}",
+        }
+        return mp4_bytes, meta
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def on_clean_script_click(entry_id: int, editor_key: str):
     current_val = st.session_state.get(editor_key, "")
     cleaned_now = clean_text_for_voiceover(current_val)
@@ -758,13 +1022,21 @@ if "view_id" in st.session_state:
     current_id = st.session_state["view_id"]
     res = get_entry(current_id)
     if res:
-        topic, script, pexels_json, pixabay_json, coverr_json, duration_info, audio_b64, audio_mime, audio_engine = res
+        topic, script, pexels_json, pixabay_json, coverr_json, selected_json, duration_info, audio_b64, audio_mime, audio_engine = res
         v_pexels = json.loads(pexels_json or "[]")
         v_pixabay = json.loads(pixabay_json or "[]")
         v_coverr = json.loads(coverr_json or "[]")
+        saved_selected_urls = json.loads(selected_json or "[]")
         active_mime = audio_mime or "audio/mp3"
 
-        st.info(f"Viewing Result: {topic} | Est. Duration: {duration_info}")
+        clips_catalog = build_all_clips_catalog(v_pexels, v_pixabay, v_coverr)
+        init_clip_selection_state(current_id, clips_catalog, saved_selected_urls)
+        current_selected_items = collect_selected_clips(current_id, clips_catalog)
+        st.session_state[f"render_clips_{current_id}"] = [c["url"] for c in current_selected_items]
+
+        st.info(
+            f"Viewing Result: {topic} | Est. Duration: {duration_info} | Selected for Render: {len(current_selected_items)}/{len(clips_catalog)}"
+        )
 
         st.subheader("📝 Script Editor & Regeneration")
         editor_key = f"script_editor_{current_id}"
@@ -905,6 +1177,93 @@ if "view_id" in st.session_state:
 
         st.divider()
 
+        st.subheader("🎬 Render Clip Selection & Video Export (TikTok / YouTube)")
+        sel_col1, sel_col2, sel_col3 = st.columns(3)
+        with sel_col1:
+            if st.button("✅ Select All Clips", key=f"sel_all_{current_id}"):
+                for item in clips_catalog:
+                    st.session_state[f"clip_sel_{current_id}_{item['id']}"] = True
+                st.rerun()
+        with sel_col2:
+            if st.button("⬜ Clear Selection", key=f"clr_all_{current_id}"):
+                for item in clips_catalog:
+                    st.session_state[f"clip_sel_{current_id}_{item['id']}"] = False
+                st.rerun()
+        with sel_col3:
+            if st.button("💾 Save Selected Clips for Render", key=f"save_sel_{current_id}"):
+                chosen_urls = [c["url"] for c in collect_selected_clips(current_id, clips_catalog)]
+                update_entry_selected_clips(current_id, chosen_urls)
+                st.session_state[f"render_clips_{current_id}"] = chosen_urls
+                st.success(f"Saved {len(chosen_urls)} selected clip(s) for render.")
+
+        if current_selected_items:
+            st.success(f"Selected for Render ({len(current_selected_items)} clip(s)):")
+            for idx_sel, s_item in enumerate(current_selected_items, start=1):
+                st.caption(f"{idx_sel}. [{s_item['source']} #{s_item['index']}] {s_item['url']}")
+        else:
+            st.warning("⚠️ No clips selected yet. Check the box under each clip you want to include in render.")
+
+        r_col1, r_col2, r_col3 = st.columns(3)
+        with r_col1:
+            target_platform = st.selectbox(
+                "Target Video Format:",
+                ["TikTok (9:16 Vertical)", "YouTube (16:9 Horizontal)"],
+                key=f"render_fmt_{current_id}",
+            )
+        with r_col2:
+            tail_mode = st.selectbox(
+                "End Timing Relative to Voiceover:",
+                ["Voiceover End + 1 Second", "Exact Voiceover End"],
+                key=f"tail_mode_{current_id}",
+            )
+        with r_col3:
+            st.write("")
+            st.write("")
+            render_btn_clicked = st.button("🎥 Render Final Video", key=f"do_render_{current_id}")
+
+        if render_btn_clicked:
+            selected_urls_now = [c["url"] for c in current_selected_items]
+            update_entry_selected_clips(current_id, selected_urls_now)
+            tail_sec = 1.0 if tail_mode == "Voiceover End + 1 Second" else 0.0
+            try:
+                if not audio_b64:
+                    raise ValueError("Generate voiceover audio first in Voiceover Studio.")
+                raw_audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
+                with st.spinner(f"Rendering {target_platform} video synced to voiceover..."):
+                    mp4_bytes, r_meta = render_final_video(
+                        selected_urls=selected_urls_now,
+                        audio_bytes=raw_audio_bytes,
+                        audio_mime=active_mime,
+                        target_format_label=target_platform,
+                        extra_tail_seconds=tail_sec,
+                    )
+                fmt_suffix = FORMAT_PROFILES[target_platform]["suffix"]
+                st.session_state[f"rendered_mp4_{current_id}"] = mp4_bytes
+                st.session_state[f"rendered_meta_{current_id}"] = r_meta
+                st.session_state[f"rendered_fname_{current_id}"] = f"video_{current_id}_{fmt_suffix}.mp4"
+                st.success(
+                    f"Rendered {target_platform} ({r_meta['resolution']}) | Audio: {r_meta['audio_duration']}s | Total Video: {r_meta['total_duration']}s | Clips: {r_meta['clips_count']} ({r_meta['per_clip_duration']}s each)."
+                )
+            except Exception as re_err:
+                st.error(f"🚨 Render Error: {str(re_err)}")
+
+        rendered_mp4 = st.session_state.get(f"rendered_mp4_{current_id}")
+        if rendered_mp4:
+            r_meta = st.session_state.get(f"rendered_meta_{current_id}") or {}
+            r_fname = st.session_state.get(f"rendered_fname_{current_id}") or f"video_{current_id}.mp4"
+            if r_meta:
+                st.caption(
+                    f"Resolution: {r_meta.get('resolution')} | Voiceover: {r_meta.get('audio_duration')}s | Final Video: {r_meta.get('total_duration')}s | Selected Clips: {r_meta.get('clips_count')}"
+                )
+            st.video(rendered_mp4)
+            st.download_button(
+                label=f"⬇️ Download Rendered Video ({r_fname})",
+                data=rendered_mp4,
+                file_name=r_fname,
+                mime="video/mp4",
+                key=f"dl_rendered_{current_id}",
+            )
+
         tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
 
         with tab1:
@@ -913,16 +1272,28 @@ if "view_id" in st.session_state:
                 st.subheader("🔵 Pexels Results")
                 for idx, v in enumerate(v_pexels):
                     st.video(v)
+                    st.checkbox(
+                        f"Include Pexels #{idx+1} in render",
+                        key=f"clip_sel_{current_id}_pexels_{idx}",
+                    )
                     st.markdown(f"[⬇️ Download Pexels {idx+1}]({v})")
             with col2:
                 st.subheader("🟢 Pixabay Results")
                 for idx, v in enumerate(v_pixabay):
                     st.video(v)
+                    st.checkbox(
+                        f"Include Pixabay #{idx+1} in render",
+                        key=f"clip_sel_{current_id}_pixabay_{idx}",
+                    )
                     st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
             with col3:
                 st.subheader("🟣 Coverr Results")
                 for idx, v in enumerate(v_coverr):
                     st.video(v)
+                    st.checkbox(
+                        f"Include Coverr #{idx+1} in render",
+                        key=f"clip_sel_{current_id}_coverr_{idx}",
+                    )
                     st.markdown(f"[⬇️ Download Coverr {idx+1}]({v})")
 
         with tab2:
@@ -931,18 +1302,30 @@ if "view_id" in st.session_state:
             st.markdown("#### Pexels Clips")
             for idx, v in enumerate(v_pexels):
                 st.video(v)
+                st.checkbox(
+                    f"Include Pexels #{idx+1} in render",
+                    key=f"clip_sel_{current_id}_pexels_{idx}",
+                )
                 st.write(f"Source: Pexels Clip {idx+1}")
 
             st.write("---")
             st.markdown("#### Pixabay Clips")
             for idx, v in enumerate(v_pixabay):
                 st.video(v)
+                st.checkbox(
+                    f"Include Pixabay #{idx+1} in render",
+                    key=f"clip_sel_{current_id}_pixabay_{idx}",
+                )
                 st.write(f"Source: Pixabay Clip {idx+1}")
 
             st.write("---")
             st.markdown("#### Coverr Clips")
             for idx, v in enumerate(v_coverr):
                 st.video(v)
+                st.checkbox(
+                    f"Include Coverr #{idx+1} in render",
+                    key=f"clip_sel_{current_id}_coverr_{idx}",
+                )
                 st.write(f"Source: Coverr Clip {idx+1}")
 
         if st.button("Back to Generator"):
@@ -992,6 +1375,7 @@ else:
                     v_pixabay,
                     duration_text,
                     coverr_v=v_coverr,
+                    selected_v=[],
                     audio_b64="",
                     audio_mime="audio/mp3",
                     audio_engine="",
