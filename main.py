@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-APP_VERSION = "V3"
+APP_VERSION = "V4"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -18,27 +18,20 @@ def sanitize_ascii_key(raw_key: str) -> str:
     return raw_key.encode("ascii", "ignore").decode("ascii").strip()
 
 
-GROQ_API_KEY = sanitize_ascii_key(os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY", ""))
-DEEPSEEK_API_KEY = sanitize_ascii_key(os.getenv("DEEPSEEK_API_KEY") or st.secrets.get("DEEPSEEK_API_KEY", ""))
-TOGETHER_API_KEY = sanitize_ascii_key(os.getenv("TOGETHER_API_KEY") or st.secrets.get("TOGETHER_API_KEY", ""))
+GOOGLE_API_KEY = sanitize_ascii_key(
+    os.getenv("GOOGLE_API_KEY")
+    or os.getenv("GEMINI_API_KEY")
+    or st.secrets.get("GOOGLE_API_KEY", "")
+    or st.secrets.get("GEMINI_API_KEY", "")
+)
 PEXELS_API_KEY = sanitize_ascii_key(os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", ""))
 PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", ""))
 
 MODEL_CATALOG = {
-    "Groq": [
-        "llama-4-scout-17b-16e-instruct",
-        "deepseek-r1-distill-llama-70b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-    ],
-    "DeepSeek": [
-        "deepseek-chat",
-        "deepseek-reasoner",
-    ],
-    "Together": [
-        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        "Qwen/Qwen2.5-72B-Instruct-Turbo",
-        "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+    "Google Gemini": [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
     ],
 }
 
@@ -85,43 +78,38 @@ def get_entry(entry_id):
     return row
 
 
-def resolve_provider_config(provider_name):
-    if provider_name == "DeepSeek":
-        return {
-            "url": "https://api.deepseek.com/chat/completions",
-            "api_key": sanitize_ascii_key(DEEPSEEK_API_KEY),
-            "label": "DeepSeek API Key",
-        }
-    if provider_name == "Together":
-        return {
-            "url": "https://api.together.xyz/v1/chat/completions",
-            "api_key": sanitize_ascii_key(TOGETHER_API_KEY),
-            "label": "Together API Key",
-        }
-    return {
-        "url": "https://api.groq.com/openai/v1/chat/completions",
-        "api_key": sanitize_ascii_key(GROQ_API_KEY),
-        "label": "Groq API Key",
+def generate_gemini_script(api_key: str, model_name: str, prompt_text: str) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    payload = {
+        "contents": [
+            {
+                "parts": [{"text": prompt_text}],
+            }
+        ]
     }
-
-
-def extract_script(response, provider_name):
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    response = requests.post(url, json=payload, headers=headers, timeout=30)
     try:
         data = response.json()
     except ValueError:
-        raise Exception(f"Non-JSON response from {provider_name} (HTTP {response.status_code}): {response.text[:300]}")
+        raise Exception(f"Non-JSON response from Google (HTTP {response.status_code}): {response.text[:300]}")
 
-    if not response.ok or "choices" not in data:
+    if not response.ok:
+        err_msg = ""
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
-            msg = data["error"].get("message") or json.dumps(data["error"])
-            raise Exception(f"{provider_name} API Error (HTTP {response.status_code}): {msg}")
-        raise Exception(f"Unexpected {provider_name} response (HTTP {response.status_code}): {str(data)[:300]}")
+            err_msg = data["error"].get("message") or json.dumps(data["error"])
+        raise Exception(f"Google API Error (HTTP {response.status_code}): {err_msg or str(data)[:300]}")
 
-    choices = data.get("choices") or []
-    if not choices or "message" not in choices[0] or "content" not in choices[0]["message"]:
-        raise Exception(f"{provider_name} returned empty choices: {str(data)[:300]}")
-
-    return choices[0]["message"]["content"]
+    candidates = data.get("candidates") or []
+    parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
+    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    script_text = "\n".join(texts).strip()
+    if not script_text:
+        raise Exception(f"Google returned empty response: {str(data)[:300]}")
+    return script_text
 
 
 init_db()
@@ -199,10 +187,8 @@ else:
     topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure")
 
     if st.button("Generate & Compare Assets"):
-        provider_cfg = resolve_provider_config(selected_provider)
-        clean_api_key = sanitize_ascii_key(provider_cfg["api_key"])
-        if not clean_api_key:
-            st.error(f"❌ {provider_cfg['label']} is missing or invalid.")
+        if not GOOGLE_API_KEY:
+            st.error("❌ Google API Key is missing.")
         elif not topic:
             st.warning("⚠️ Please enter a topic.")
         else:
@@ -211,21 +197,11 @@ else:
             try:
                 status_msg.info("⏳ Step 1: Brainstorming Script...")
                 progress_bar.progress(20)
-                headers = {
-                    "Authorization": f"Bearer {clean_api_key}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "model": selected_model,
-                    "messages": [{"role": "user", "content": f"Write a detailed video script about {topic}"}],
-                }
-                res = requests.post(
-                    provider_cfg["url"],
-                    json=payload,
-                    headers=headers,
-                    timeout=30,
+                script = generate_gemini_script(
+                    api_key=GOOGLE_API_KEY,
+                    model_name=selected_model,
+                    prompt_text=f"Write a detailed video script about {topic}",
                 )
-                script = extract_script(res, selected_provider)
 
                 word_count = len(script.split())
                 est_seconds = math.ceil(word_count / 2.5)
