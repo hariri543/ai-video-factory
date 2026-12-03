@@ -19,7 +19,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V18"
+APP_VERSION = "V20"
 
 FORMAT_PROFILES = {
     "TikTok (9:16 Vertical)": {
@@ -253,12 +253,29 @@ def update_entry_script(entry_id, script, duration):
     conn.close()
 
 
-def update_entry_selected_clips(entry_id, selected_clips):
+def update_entry_selected_clips(entry_id, selected_clips_payload):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
     c.execute(
         "UPDATE history SET selected_v=? WHERE id=?",
-        (json.dumps(selected_clips or []), entry_id),
+        (json.dumps(selected_clips_payload or []), entry_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_entry_media(entry_id, pexels_v, pixabay_v, coverr_v, selected_v=None):
+    conn = sqlite3.connect("history.db")
+    c = conn.cursor()
+    c.execute(
+        "UPDATE history SET pexels_v=?, pixabay_v=?, coverr_v=?, selected_v=? WHERE id=?",
+        (
+            json.dumps(pexels_v or []),
+            json.dumps(pixabay_v or []),
+            json.dumps(coverr_v or []),
+            json.dumps(selected_v or []),
+            entry_id,
+        ),
     )
     conn.commit()
     conn.close()
@@ -301,6 +318,12 @@ def compute_duration_info(script_text: str) -> str:
     est_seconds = max(5, math.ceil(word_count / 2.5))
     needed_clips = min(max(6, math.ceil(est_seconds / 4)), 10)
     return f"~{est_seconds}s ({needed_clips} clips/source)"
+
+
+def estimate_needed_clips(script_text: str) -> int:
+    word_count = len((script_text or "").split())
+    est_seconds = max(5, math.ceil(word_count / 2.5))
+    return min(max(6, math.ceil(est_seconds / 4)), 10)
 
 
 def build_prompt_from_template(template_text: str, topic_text: str) -> str:
@@ -749,6 +772,14 @@ def _clip_vert_key(entry_id: int, clip_id: str) -> str:
     return f"clip_sel_{entry_id}_{clip_id}_vert"
 
 
+def _clip_start_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_start_{entry_id}_{clip_id}"
+
+
+def _clip_end_key(entry_id: int, clip_id: str) -> str:
+    return f"clip_end_{entry_id}_{clip_id}"
+
+
 def _sync_clip_toggle(entry_id: int, clip_id: str, src_key: str, dst_key: str):
     val = bool(st.session_state.get(src_key, False))
     st.session_state[dst_key] = val
@@ -763,20 +794,52 @@ def _set_all_clips_selection(entry_id: int, catalog: list, state_val: bool):
         st.session_state[_clip_vert_key(entry_id, cid)] = state_val
 
 
-def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_urls: list):
-    saved_set = set(saved_selected_urls or [])
+def reset_clip_session_keys(entry_id: int, catalog: list):
+    for item in catalog:
+        cid = item["id"]
+        for k in (
+            _clip_master_key(entry_id, cid),
+            _clip_cmp_key(entry_id, cid),
+            _clip_vert_key(entry_id, cid),
+            _clip_start_key(entry_id, cid),
+            _clip_end_key(entry_id, cid),
+        ):
+            st.session_state.pop(k, None)
+
+
+def init_clip_selection_state(entry_id: int, catalog: list, saved_selected_data: list):
+    saved_map = {}
+    for entry_item in (saved_selected_data or []):
+        if isinstance(entry_item, dict) and entry_item.get("url"):
+            saved_map[entry_item["url"]] = {
+                "start_sec": float(entry_item.get("start_sec") or 0.0),
+                "end_sec": float(entry_item.get("end_sec") or 0.0),
+            }
+        elif isinstance(entry_item, str):
+            saved_map[entry_item] = {"start_sec": 0.0, "end_sec": 0.0}
+
     for item in catalog:
         cid = item["id"]
         m_key = _clip_master_key(entry_id, cid)
         c_key = _clip_cmp_key(entry_id, cid)
         v_key = _clip_vert_key(entry_id, cid)
+        s_key = _clip_start_key(entry_id, cid)
+        e_key = _clip_end_key(entry_id, cid)
+
+        is_saved = item["url"] in saved_map
         if m_key not in st.session_state:
-            st.session_state[m_key] = item["url"] in saved_set
+            st.session_state[m_key] = is_saved
         val = bool(st.session_state[m_key])
         if c_key not in st.session_state:
             st.session_state[c_key] = val
         if v_key not in st.session_state:
             st.session_state[v_key] = val
+
+        saved_rng = saved_map.get(item["url"], {"start_sec": 0.0, "end_sec": 0.0})
+        if s_key not in st.session_state:
+            st.session_state[s_key] = float(saved_rng["start_sec"])
+        if e_key not in st.session_state:
+            st.session_state[e_key] = float(saved_rng["end_sec"])
 
 
 def collect_selected_clips(entry_id: int, catalog: list):
@@ -790,7 +853,15 @@ def collect_selected_clips(entry_id: int, catalog: list):
             )
         )
         if val:
-            selected.append(item)
+            start_s = max(0.0, float(st.session_state.get(_clip_start_key(entry_id, cid), 0.0) or 0.0))
+            end_s = max(0.0, float(st.session_state.get(_clip_end_key(entry_id, cid), 0.0) or 0.0))
+            selected.append(
+                {
+                    **item,
+                    "start_sec": start_s,
+                    "end_sec": end_s,
+                }
+            )
     return selected
 
 
@@ -858,7 +929,7 @@ def get_audio_duration_seconds(audio_bytes: bytes, mime_type: str = "audio/mp3")
 
 
 def render_final_video(
-    selected_urls: list,
+    selected_clips_info: list,
     audio_bytes: bytes,
     audio_mime: str,
     target_format_label: str,
@@ -868,7 +939,7 @@ def render_final_video(
     if not ffmpeg_bin:
         raise Exception("ffmpeg is not installed in this environment. Add 'ffmpeg' to packages.txt on Streamlit Cloud.")
 
-    if not selected_urls:
+    if not selected_clips_info:
         raise ValueError("Please select at least one video clip for rendering.")
 
     if not audio_bytes:
@@ -880,7 +951,6 @@ def render_final_video(
 
     audio_dur = get_audio_duration_seconds(audio_bytes, audio_mime)
     total_video_dur = max(1.0, audio_dur + float(extra_tail_seconds))
-    per_clip_dur = max(0.5, total_video_dur / float(len(selected_urls)))
 
     work_dir = tempfile.mkdtemp(prefix="aivf_render_")
     try:
@@ -889,8 +959,42 @@ def render_final_video(
         with open(audio_path, "wb") as af:
             af.write(audio_bytes)
 
+        custom_durations = []
+        for c_info in selected_clips_info:
+            s_sec = max(0.0, float(c_info.get("start_sec") or 0.0))
+            e_sec = max(0.0, float(c_info.get("end_sec") or 0.0))
+            if e_sec > 0.0:
+                if e_sec <= s_sec:
+                    raise ValueError(
+                        f"Invalid range for [{c_info.get('source')} #{c_info.get('index')}]: End second ({e_sec}s) must be greater than Start second ({s_sec}s)."
+                    )
+                custom_durations.append(e_sec - s_sec)
+            else:
+                custom_durations.append(None)
+
+        has_any_custom_range = any(d is not None for d in custom_durations)
+        unspecified_count = sum(1 for d in custom_durations if d is None)
+        sum_specified = sum(d for d in custom_durations if d is not None)
+        remaining_for_unspecified = max(0.5, total_video_dur - sum_specified)
+        auto_each_dur = (
+            max(0.5, remaining_for_unspecified / float(unspecified_count))
+            if unspecified_count > 0
+            else 0.0
+        )
+        even_total_dur = max(0.5, total_video_dur / float(len(selected_clips_info)))
+
         norm_clips = []
-        for idx, clip_url in enumerate(selected_urls):
+        accumulated_video_dur = 0.0
+
+        for idx, c_info in enumerate(selected_clips_info):
+            clip_url = c_info["url"]
+            s_sec = max(0.0, float(c_info.get("start_sec") or 0.0))
+
+            if has_any_custom_range:
+                clip_dur = custom_durations[idx] if custom_durations[idx] is not None else auto_each_dur
+            else:
+                clip_dur = even_total_dur
+
             raw_clip_path = os.path.join(work_dir, f"raw_{idx}.mp4")
             norm_clip_path = os.path.join(work_dir, f"norm_{idx}.mp4")
 
@@ -910,10 +1014,12 @@ def render_final_video(
                 "-y",
                 "-stream_loop",
                 "-1",
+                "-ss",
+                f"{s_sec:.3f}",
                 "-i",
                 raw_clip_path,
                 "-t",
-                f"{per_clip_dur:.3f}",
+                f"{clip_dur:.3f}",
                 "-vf",
                 vf_chain,
                 "-an",
@@ -929,6 +1035,29 @@ def render_final_video(
             if proc_n.returncode != 0 or not os.path.isfile(norm_clip_path):
                 raise Exception(f"Failed normalizing clip #{idx + 1}: {(proc_n.stderr or '')[-300:]}")
             norm_clips.append(norm_clip_path)
+            accumulated_video_dur += clip_dur
+
+        if accumulated_video_dur < total_video_dur and norm_clips:
+            deficit = total_video_dur - accumulated_video_dur
+            last_clip = norm_clips[-1]
+            padded_last = os.path.join(work_dir, "padded_last.mp4")
+            base_last = auto_each_dur if custom_durations[-1] is None else custom_durations[-1]
+            cmd_pad = [
+                ffmpeg_bin,
+                "-y",
+                "-stream_loop",
+                "-1",
+                "-i",
+                last_clip,
+                "-t",
+                f"{base_last + deficit:.3f}",
+                "-c:v",
+                "copy",
+                padded_last,
+            ]
+            proc_p = subprocess.run(cmd_pad, capture_output=True, text=True, timeout=120)
+            if proc_p.returncode == 0 and os.path.isfile(padded_last):
+                norm_clips[-1] = padded_last
 
         concat_list_path = os.path.join(work_dir, "clips.txt")
         with open(concat_list_path, "w", encoding="utf-8") as lf:
@@ -990,9 +1119,9 @@ def render_final_video(
         meta = {
             "audio_duration": round(audio_dur, 2),
             "total_duration": round(total_video_dur, 2),
-            "per_clip_duration": round(per_clip_dur, 2),
-            "clips_count": len(selected_urls),
+            "clips_count": len(selected_clips_info),
             "resolution": f"{width}x{height}",
+            "custom_ranges": has_any_custom_range,
         }
         return mp4_bytes, meta
     finally:
@@ -1065,13 +1194,12 @@ if "view_id" in st.session_state:
         v_pexels = json.loads(pexels_json or "[]")
         v_pixabay = json.loads(pixabay_json or "[]")
         v_coverr = json.loads(coverr_json or "[]")
-        saved_selected_urls = json.loads(selected_json or "[]")
+        saved_selected_data = json.loads(selected_json or "[]")
         active_mime = audio_mime or "audio/mp3"
 
         clips_catalog = build_all_clips_catalog(v_pexels, v_pixabay, v_coverr)
-        init_clip_selection_state(current_id, clips_catalog, saved_selected_urls)
+        init_clip_selection_state(current_id, clips_catalog, saved_selected_data)
         current_selected_items = collect_selected_clips(current_id, clips_catalog)
-        st.session_state[f"render_clips_{current_id}"] = [c["url"] for c in current_selected_items]
 
         st.info(
             f"Viewing Result: {topic} | Est. Duration: {duration_info} | Selected for Render: {len(current_selected_items)}/{len(clips_catalog)}"
@@ -1216,7 +1344,43 @@ if "view_id" in st.session_state:
 
         st.divider()
 
-        st.subheader("🎬 Render Clip Selection & Video Export (TikTok / YouTube)")
+        st.subheader("🔎 Custom Clip Search Keywords")
+        kw_key = f"custom_search_kw_{current_id}"
+        if kw_key not in st.session_state:
+            st.session_state[kw_key] = topic
+        kw_col1, kw_col2 = st.columns([3, 1])
+        with kw_col1:
+            custom_keywords = st.text_input(
+                "Search keywords for Pexels / Pixabay / Coverr (default is topic, or enter custom keywords):",
+                key=kw_key,
+            )
+        with kw_col2:
+            st.write("")
+            st.write("")
+            refetch_clicked = st.button("🔎 Re-fetch Clips", key=f"refetch_clips_{current_id}")
+
+        if refetch_clicked:
+            query_to_use = (custom_keywords or "").strip()
+            if not query_to_use:
+                st.warning("⚠️ Enter search keywords first.")
+            else:
+                try:
+                    n_clips = estimate_needed_clips(edited_script or script or "")
+                    with st.spinner(f"Searching clips for '{query_to_use}'..."):
+                        new_pex, new_pix, new_cov = fetch_media_clips(query_to_use, n_clips)
+                    reset_clip_session_keys(current_id, clips_catalog)
+                    update_entry_media(current_id, new_pex, new_pix, new_cov, selected_v=[])
+                    st.session_state.pop(f"rendered_mp4_{current_id}", None)
+                    st.success(f"Updated clips using keywords: '{query_to_use}'.")
+                    st.rerun()
+                except Exception as ref_err:
+                    st.error(f"🚨 Search Error: {str(ref_err)}")
+
+        st.divider()
+
+        st.subheader("🎬 Render Clip Selection, Trim Range & Video Export (TikTok / YouTube)")
+        st.caption("Default (0.0s to 0.0s): uses full clip and syncs total duration to voiceover (+1s). Or set Start Sec & End Sec (e.g., 5.0 to 10.0) for a specific segment.")
+
         sel_col1, sel_col2, sel_col3 = st.columns(3)
         with sel_col1:
             if st.button("✅ Select All Clips", key=f"sel_all_{current_id}"):
@@ -1227,16 +1391,27 @@ if "view_id" in st.session_state:
                 _set_all_clips_selection(current_id, clips_catalog, False)
                 st.rerun()
         with sel_col3:
-            if st.button("💾 Save Selected Clips for Render", key=f"save_sel_{current_id}"):
-                chosen_urls = [c["url"] for c in collect_selected_clips(current_id, clips_catalog)]
-                update_entry_selected_clips(current_id, chosen_urls)
-                st.session_state[f"render_clips_{current_id}"] = chosen_urls
-                st.success(f"Saved {len(chosen_urls)} selected clip(s) for render.")
+            if st.button("💾 Save Selected Clips & Ranges", key=f"save_sel_{current_id}"):
+                chosen_payload = [
+                    {
+                        "url": c["url"],
+                        "source": c["source"],
+                        "index": c["index"],
+                        "start_sec": c["start_sec"],
+                        "end_sec": c["end_sec"],
+                    }
+                    for c in current_selected_items
+                ]
+                update_entry_selected_clips(current_id, chosen_payload)
+                st.success(f"Saved {len(chosen_payload)} selected clip(s) and time ranges for render.")
 
         if current_selected_items:
             st.success(f"Selected for Render ({len(current_selected_items)} clip(s)):")
             for idx_sel, s_item in enumerate(current_selected_items, start=1):
-                st.caption(f"{idx_sel}. [{s_item['source']} #{s_item['index']}] {s_item['url']}")
+                s_v = s_item["start_sec"]
+                e_v = s_item["end_sec"]
+                range_txt = f"{s_v:g}s -> {e_v:g}s (trim {e_v - s_v:g}s)" if e_v > 0 else f"from {s_v:g}s -> auto/end"
+                st.caption(f"{idx_sel}. [{s_item['source']} #{s_item['index']}] [{range_txt}] {s_item['url']}")
         else:
             st.warning("⚠️ No clips selected yet. Check the box under each clip you want to include in render.")
 
@@ -1259,8 +1434,17 @@ if "view_id" in st.session_state:
             render_btn_clicked = st.button("🎥 Render Final Video", key=f"do_render_{current_id}")
 
         if render_btn_clicked:
-            selected_urls_now = [c["url"] for c in current_selected_items]
-            update_entry_selected_clips(current_id, selected_urls_now)
+            chosen_payload = [
+                {
+                    "url": c["url"],
+                    "source": c["source"],
+                    "index": c["index"],
+                    "start_sec": c["start_sec"],
+                    "end_sec": c["end_sec"],
+                }
+                for c in current_selected_items
+            ]
+            update_entry_selected_clips(current_id, chosen_payload)
             tail_sec = 1.0 if tail_mode == "Voiceover End + 1 Second" else 0.0
             try:
                 if not audio_b64:
@@ -1268,7 +1452,7 @@ if "view_id" in st.session_state:
                 raw_audio_bytes = base64.b64decode(audio_b64.encode("ascii"))
                 with st.spinner(f"Rendering {target_platform} video synced to voiceover..."):
                     mp4_bytes, r_meta = render_final_video(
-                        selected_urls=selected_urls_now,
+                        selected_clips_info=current_selected_items,
                         audio_bytes=raw_audio_bytes,
                         audio_mime=active_mime,
                         target_format_label=target_platform,
@@ -1279,7 +1463,7 @@ if "view_id" in st.session_state:
                 st.session_state[f"rendered_meta_{current_id}"] = r_meta
                 st.session_state[f"rendered_fname_{current_id}"] = f"video_{current_id}_{fmt_suffix}.mp4"
                 st.success(
-                    f"Rendered {target_platform} ({r_meta['resolution']}) | Audio: {r_meta['audio_duration']}s | Total Video: {r_meta['total_duration']}s | Clips: {r_meta['clips_count']} ({r_meta['per_clip_duration']}s each)."
+                    f"Rendered {target_platform} ({r_meta['resolution']}) | Audio: {r_meta['audio_duration']}s | Total Video: {r_meta['total_duration']}s | Clips: {r_meta['clips_count']}."
                 )
             except Exception as re_err:
                 st.error(f"🚨 Render Error: {str(re_err)}")
@@ -1301,6 +1485,31 @@ if "view_id" in st.session_state:
                 key=f"dl_rendered_{current_id}",
             )
 
+        def _render_clip_card_controls(cid: str, label_prefix: str, tab_tag: str):
+            toggle_key = _clip_cmp_key(current_id, cid) if tab_tag == "cmp" else _clip_vert_key(current_id, cid)
+            other_key = _clip_vert_key(current_id, cid) if tab_tag == "cmp" else _clip_cmp_key(current_id, cid)
+            st.checkbox(
+                f"Include {label_prefix} in render",
+                key=toggle_key,
+                on_change=_sync_clip_toggle,
+                args=(current_id, cid, toggle_key, other_key),
+            )
+            t_col1, t_col2 = st.columns(2)
+            with t_col1:
+                st.number_input(
+                    "Start Sec (0 = start)",
+                    min_value=0.0,
+                    step=0.5,
+                    key=_clip_start_key(current_id, cid),
+                )
+            with t_col2:
+                st.number_input(
+                    "End Sec (0 = auto)",
+                    min_value=0.0,
+                    step=0.5,
+                    key=_clip_end_key(current_id, cid),
+                )
+
         tab1, tab2 = st.tabs(["📊 Side-by-Side Comparison", "📱 Full Vertical View"])
 
         with tab1:
@@ -1309,37 +1518,19 @@ if "view_id" in st.session_state:
                 st.subheader("🔵 Pexels Results")
                 for idx, v in enumerate(v_pexels):
                     st.video(v)
-                    cid = f"pexels_{idx}"
-                    st.checkbox(
-                        f"Include Pexels #{idx+1} in render",
-                        key=_clip_cmp_key(current_id, cid),
-                        on_change=_sync_clip_toggle,
-                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
-                    )
+                    _render_clip_card_controls(f"pexels_{idx}", f"Pexels #{idx+1}", "cmp")
                     st.markdown(f"[⬇️ Download Pexels {idx+1}]({v})")
             with col2:
                 st.subheader("🟢 Pixabay Results")
                 for idx, v in enumerate(v_pixabay):
                     st.video(v)
-                    cid = f"pixabay_{idx}"
-                    st.checkbox(
-                        f"Include Pixabay #{idx+1} in render",
-                        key=_clip_cmp_key(current_id, cid),
-                        on_change=_sync_clip_toggle,
-                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
-                    )
+                    _render_clip_card_controls(f"pixabay_{idx}", f"Pixabay #{idx+1}", "cmp")
                     st.markdown(f"[⬇️ Download Pixabay {idx+1}]({v})")
             with col3:
                 st.subheader("🟣 Coverr Results")
                 for idx, v in enumerate(v_coverr):
                     st.video(v)
-                    cid = f"coverr_{idx}"
-                    st.checkbox(
-                        f"Include Coverr #{idx+1} in render",
-                        key=_clip_cmp_key(current_id, cid),
-                        on_change=_sync_clip_toggle,
-                        args=(current_id, cid, _clip_cmp_key(current_id, cid), _clip_vert_key(current_id, cid)),
-                    )
+                    _render_clip_card_controls(f"coverr_{idx}", f"Coverr #{idx+1}", "cmp")
                     st.markdown(f"[⬇️ Download Coverr {idx+1}]({v})")
 
         with tab2:
@@ -1348,39 +1539,21 @@ if "view_id" in st.session_state:
             st.markdown("#### Pexels Clips")
             for idx, v in enumerate(v_pexels):
                 st.video(v)
-                cid = f"pexels_{idx}"
-                st.checkbox(
-                    f"Include Pexels #{idx+1} in render",
-                    key=_clip_vert_key(current_id, cid),
-                    on_change=_sync_clip_toggle,
-                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
-                )
+                _render_clip_card_controls(f"pexels_{idx}", f"Pexels #{idx+1}", "vert")
                 st.write(f"Source: Pexels Clip {idx+1}")
 
             st.write("---")
             st.markdown("#### Pixabay Clips")
             for idx, v in enumerate(v_pixabay):
                 st.video(v)
-                cid = f"pixabay_{idx}"
-                st.checkbox(
-                    f"Include Pixabay #{idx+1} in render",
-                    key=_clip_vert_key(current_id, cid),
-                    on_change=_sync_clip_toggle,
-                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
-                )
+                _render_clip_card_controls(f"pixabay_{idx}", f"Pixabay #{idx+1}", "vert")
                 st.write(f"Source: Pixabay Clip {idx+1}")
 
             st.write("---")
             st.markdown("#### Coverr Clips")
             for idx, v in enumerate(v_coverr):
                 st.video(v)
-                cid = f"coverr_{idx}"
-                st.checkbox(
-                    f"Include Coverr #{idx+1} in render",
-                    key=_clip_vert_key(current_id, cid),
-                    on_change=_sync_clip_toggle,
-                    args=(current_id, cid, _clip_vert_key(current_id, cid), _clip_cmp_key(current_id, cid)),
-                )
+                _render_clip_card_controls(f"coverr_{idx}", f"Coverr #{idx+1}", "vert")
                 st.write(f"Source: Coverr Clip {idx+1}")
 
         if st.button("Back to Generator"):
@@ -1415,9 +1588,7 @@ else:
                 )
 
                 duration_text = compute_duration_info(script)
-                word_count = len(script.split())
-                est_seconds = max(5, math.ceil(word_count / 2.5))
-                needed_clips = min(max(6, math.ceil(est_seconds / 4)), 10)
+                needed_clips = estimate_needed_clips(script)
 
                 status_msg.info("🔍 Step 2 & 3: Fetching clips from Pexels, Pixabay, and Coverr...")
                 progress_bar.progress(65)
