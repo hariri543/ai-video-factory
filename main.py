@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+APP_VERSION = "V1"
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY", "")
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", "")
@@ -77,12 +79,20 @@ def extract_groq_script(response):
 
 init_db()
 
-st.set_page_config(page_title="Mohab AI Video Factory", layout="wide")
+st.set_page_config(page_title=f"AI Video factory - {APP_VERSION}", layout="wide")
 
 st.sidebar.title("Factory Control")
+st.sidebar.caption(f"Version: {APP_VERSION}")
 st.sidebar.subheader("Brain Configuration")
-available_models = ["llama-3.3-70b-versatile", "llama-3.1-70b-versatile", "llama-3.1-8b-instant"]
-selected_model = st.sidebar.selectbox("Active AI Model:", available_models)
+available_models = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+    "mixtral-8x7b-32768",
+]
+preset_model = st.sidebar.selectbox("Active AI Model:", available_models)
+custom_model = st.sidebar.text_input("Custom Model ID (optional):", placeholder="Leave empty to use selection above")
+selected_model = custom_model.strip() if custom_model.strip() else preset_model
 
 st.sidebar.divider()
 st.sidebar.subheader("Recent Generations")
@@ -95,7 +105,7 @@ for item_id, item_topic in get_history():
     if st.sidebar.button(f"📄 {item_topic[:20]}...", key=f"hist_{item_id}"):
         st.session_state["view_id"] = item_id
 
-st.title("🎬 Mohab AI Video Factory")
+st.title(f"AI Video factory ({APP_VERSION})")
 
 if "view_id" in st.session_state:
     res = get_entry(st.session_state["view_id"])
