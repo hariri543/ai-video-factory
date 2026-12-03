@@ -1,5 +1,6 @@
 import streamlit as st
 import os
+import re
 import requests
 import sqlite3
 import json
@@ -12,7 +13,7 @@ from gtts import gTTS
 
 load_dotenv()
 
-APP_VERSION = "V5"
+APP_VERSION = "V6"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -38,11 +39,52 @@ MODEL_CATALOG = {
     ],
 }
 
+TONE_PROFILES = {
+    "Documentary": {
+        "style_note": "Write in a calm, authoritative, narrative documentary style suitable for spoken voiceover.",
+        "default_speed": "Normal",
+    },
+    "Political": {
+        "style_note": "Write in a measured, formal, analytical political commentary style suitable for spoken broadcast.",
+        "default_speed": "Normal",
+    },
+    "Economic": {
+        "style_note": "Write in a clear, structured, objective economic analysis style suitable for spoken narration.",
+        "default_speed": "Normal",
+    },
+    "Children": {
+        "style_note": "Write in a warm, friendly, simple, engaging style for children's narration.",
+        "default_speed": "Slow",
+    },
+    "General": {
+        "style_note": "Write in a natural, clear, conversational narration style.",
+        "default_speed": "Normal",
+    },
+}
+
 DEFAULT_PROMPT_TEMPLATE = (
-    "Write a clear, engaging, and well-structured video script about: '{topic}'.\n"
-    "Critical rule: Match the language of the topic strictly. If the topic is in Arabic, write the entire script in natural Arabic. "
-    "If the topic is in English, write the entire script in English. Use the same language as '{topic}' for every sentence."
+    "Write a natural spoken voiceover script about: '{topic}'.\n"
+    "Tone guidance: {tone_style}\n"
+    "Strict formatting rules for voiceover:\n"
+    "- Output pure spoken sentences only.\n"
+    "- Do NOT use asterisks (*), markdown symbols (#, -, `), bullet points, emojis, stage directions like [Scene 1] or (Pause), or labels like Narrator:.\n"
+    "- Match the exact language of '{topic}' (Arabic if the topic is in Arabic, English if the topic is in English)."
 )
+
+
+def clean_text_for_voiceover(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    # إزالة النجوم والرموز الزخرفية والوسوم الأقواسية الخاصة بالإخراج
+    cleaned = re.sub(r"[\*\#\~\_\`\•\▶\▸\►]+", " ", cleaned)
+    cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
+    cleaned = re.sub(r"\([^\)]*\)", " ", cleaned)
+    cleaned = re.sub(r"(?im)^(narrator|voiceover|speaker|scene\s*\d*|المعلق|المتحدث|المشهد\s*\d*)\s*:\s*", "", cleaned)
+    # توحيد المسافات والأسطر الفارغة بشكل نظيف للقراءة
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+    lines = [line for line in lines if line]
+    return "\n\n".join(lines).strip()
 
 
 def init_db():
@@ -73,19 +115,24 @@ def save_to_db(topic, script, pexels_v, pixabay_v, duration, audio_b64=""):
     return new_id
 
 
-def update_entry_script_and_audio(entry_id, script, duration, audio_b64=None):
+def update_entry_script(entry_id, script, duration):
     conn = sqlite3.connect("history.db")
     c = conn.cursor()
-    if audio_b64 is not None:
-        c.execute(
-            "UPDATE history SET script=?, duration=?, audio_b64=? WHERE id=?",
-            (script, duration, audio_b64, entry_id),
-        )
-    else:
-        c.execute(
-            "UPDATE history SET script=?, duration=? WHERE id=?",
-            (script, duration, entry_id),
-        )
+    c.execute(
+        "UPDATE history SET script=?, duration=? WHERE id=?",
+        (script, duration, entry_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_entry_audio(entry_id, audio_b64):
+    conn = sqlite3.connect("history.db")
+    c = conn.cursor()
+    c.execute(
+        "UPDATE history SET audio_b64=? WHERE id=?",
+        (audio_b64 or "", entry_id),
+    )
     conn.commit()
     conn.close()
 
@@ -115,16 +162,29 @@ def compute_duration_info(script_text: str) -> str:
     return f"~{est_seconds}s ({needed_clips} clips/source)"
 
 
-def build_prompt_from_template(template_text: str, topic_text: str) -> str:
+def build_prompt_from_template(template_text: str, topic_text: str, tone_name: str = "Documentary") -> str:
     tpl = (template_text or "").strip() or DEFAULT_PROMPT_TEMPLATE
     topic_clean = (topic_text or "").strip()
-    if "{topic}" in tpl:
-        rendered = tpl.replace("{topic}", topic_clean)
+    tone_info = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
+    style_note = tone_info["style_note"]
+
+    rendered = tpl
+    if "{topic}" in rendered:
+        rendered = rendered.replace("{topic}", topic_clean)
     else:
-        rendered = f"{tpl}\n\nTopic: {topic_clean}"
+        rendered = f"{rendered}\n\nTopic: {topic_clean}"
+
+    if "{tone}" in rendered:
+        rendered = rendered.replace("{tone}", tone_name)
+    if "{tone_style}" in rendered:
+        rendered = rendered.replace("{tone_style}", style_note)
+    else:
+        rendered = f"{rendered}\nVoiceover Tone ({tone_name}): {style_note}"
+
     return (
         f"{rendered}\n\n"
-        f"Language enforcement: Write strictly in the same language as the topic '{topic_clean}'."
+        f"Language enforcement: Write strictly in the same language as the topic '{topic_clean}'. "
+        f"Do not include asterisks or markdown formatting."
     )
 
 
@@ -137,25 +197,41 @@ def detect_tts_lang(text: str) -> str:
     return "en"
 
 
-def synthesize_tts_mp3(text: str, voice_gender: str = "Female", speed_option: str = "Normal") -> bytes:
-    cleaned_text = (text or "").strip()
-    if not cleaned_text:
-        raise ValueError("Script text is empty.")
+def synthesize_tts_mp3(
+    text: str,
+    voice_gender: str = "Female",
+    speed_option: str = "Normal",
+    tone_name: str = "Documentary",
+) -> bytes:
+    spoken_text = clean_text_for_voiceover(text)
+    if not spoken_text:
+        raise ValueError("Script text is empty after cleaning.")
 
-    lang_code = detect_tts_lang(cleaned_text)
+    lang_code = detect_tts_lang(spoken_text)
     slow_flag = speed_option == "Slow"
 
-    # اختيار تفضيل الصوت (Male / Female) عبر tld عند الإمكان مع الحفاظ على التوافق الكامل
-    tld_map = {
-        ("en", "Female"): "com",
-        ("en", "Male"): "co.uk",
-        ("ar", "Female"): "com",
-        ("ar", "Male"): "com.eg",
+    tld_by_tone_and_gender = {
+        ("en", "Female", "Documentary"): "com",
+        ("en", "Male", "Documentary"): "co.uk",
+        ("en", "Female", "Political"): "ca",
+        ("en", "Male", "Political"): "com.au",
+        ("en", "Female", "Economic"): "co.in",
+        ("en", "Male", "Economic"): "co.uk",
+        ("en", "Female", "Children"): "com",
+        ("en", "Male", "Children"): "co.uk",
+        ("ar", "Female", "Documentary"): "com",
+        ("ar", "Male", "Documentary"): "com.eg",
+        ("ar", "Female", "Political"): "ae",
+        ("ar", "Male", "Political"): "com.sa",
+        ("ar", "Female", "Economic"): "com",
+        ("ar", "Male", "Economic"): "com.eg",
+        ("ar", "Female", "Children"): "com",
+        ("ar", "Male", "Children"): "com.eg",
     }
-    tld_choice = tld_map.get((lang_code, voice_gender), "com")
+    tld_choice = tld_by_tone_and_gender.get((lang_code, voice_gender, tone_name), "com")
 
     buf = io.BytesIO()
-    tts = gTTS(text=cleaned_text, lang=lang_code, tld=tld_choice, slow=slow_flag)
+    tts = gTTS(text=spoken_text, lang=lang_code, tld=tld_choice, slow=slow_flag)
     tts.write_to_fp(buf)
     buf.seek(0)
     return buf.read()
@@ -189,10 +265,10 @@ def generate_gemini_script(api_key: str, model_name: str, prompt_text: str) -> s
     candidates = data.get("candidates") or []
     parts = (candidates[0].get("content", {}).get("parts") or []) if candidates else []
     texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
-    script_text = "\n".join(texts).strip()
-    if not script_text:
+    raw_script = "\n".join(texts).strip()
+    if not raw_script:
         raise Exception(f"Google returned empty response: {str(data)[:300]}")
-    return script_text
+    return clean_text_for_voiceover(raw_script)
 
 
 def fetch_media_clips(topic_text: str, needed_clips: int):
@@ -271,83 +347,104 @@ if "view_id" in st.session_state:
 
         st.info(f"Viewing Result: {topic} | Est. Duration: {duration_info}")
 
-        # مربع تعديل أو لصق نص جديد بالكامل وإعادة البحث أو تغيير البرومبت
         st.subheader("📝 Script Editor & Regeneration")
+        editor_key = f"script_editor_{current_id}"
+        if editor_key not in st.session_state:
+            st.session_state[editor_key] = clean_text_for_voiceover(script or "")
+
         edited_script = st.text_area(
-            "Edit script text (modify/delete words or paste a completely new script):",
-            value=script or "",
+            "Edit script text (change/delete a word, remove stray stars, or paste a completely new script):",
             height=260,
-            key=f"script_editor_{current_id}",
+            key=editor_key,
         )
 
-        col_act1, col_act2, col_act3 = st.columns(3)
+        col_act1, col_act2, col_act3, col_act4 = st.columns(4)
         with col_act1:
             if st.button("💾 Save Script Changes", key=f"save_script_{current_id}"):
                 new_dur = compute_duration_info(edited_script)
-                update_entry_script_and_audio(current_id, edited_script, new_dur, audio_b64=None)
-                st.success("Script updated.")
+                update_entry_script(current_id, edited_script, new_dur)
+                st.success("Script saved. You can now regenerate or update the audio.")
                 st.rerun()
 
         with col_act2:
-            if st.button("🔄 Regenerate Script (Search Again)", key=f"regen_script_{current_id}"):
+            if st.button("🧹 Strip Stars & Symbols", key=f"clean_script_{current_id}"):
+                cleaned_now = clean_text_for_voiceover(edited_script)
+                st.session_state[editor_key] = cleaned_now
+                new_dur = compute_duration_info(cleaned_now)
+                update_entry_script(current_id, cleaned_now, new_dur)
+                st.rerun()
+
+        with col_act3:
+            if st.button("🔄 Regenerate Script", key=f"regen_script_{current_id}"):
                 if not GOOGLE_API_KEY:
                     st.error("❌ Google API Key is missing.")
                 else:
                     try:
-                        final_prompt = build_prompt_from_template(st.session_state["prompt_template"], topic)
+                        tone_now = st.session_state.get(f"voice_tone_{current_id}", "Documentary")
+                        final_prompt = build_prompt_from_template(st.session_state["prompt_template"], topic, tone_now)
                         fresh_script = generate_gemini_script(
                             api_key=GOOGLE_API_KEY,
                             model_name=selected_model,
                             prompt_text=final_prompt,
                         )
                         new_dur = compute_duration_info(fresh_script)
-                        update_entry_script_and_audio(current_id, fresh_script, new_dur, audio_b64=None)
-                        st.success("New script generated.")
+                        update_entry_script(current_id, fresh_script, new_dur)
+                        st.session_state[editor_key] = fresh_script
+                        st.success("New clean script generated.")
                         st.rerun()
                     except Exception as e:
                         st.error(f"🚨 Error: {str(e)}")
 
-        with col_act3:
-            if st.button("✍️ Change Prompt & Search Again", key=f"change_prompt_go_{current_id}"):
+        with col_act4:
+            if st.button("✍️ Change Prompt & Search", key=f"change_prompt_go_{current_id}"):
                 del st.session_state["view_id"]
                 st.rerun()
 
         st.divider()
 
-        # مرحلة تحويل النص إلى مقطع صوتي
-        st.subheader("🎙️ Text-to-Speech (Voiceover)")
-        v_col1, v_col2, v_col3 = st.columns(3)
+        st.subheader("🎙️ Voiceover Studio (Generate & Re-generate Audio)")
+        v_col1, v_col2, v_col3, v_col4 = st.columns(4)
         with v_col1:
-            voice_gender = st.selectbox("Voice Gender:", ["Female", "Male"], key=f"voice_gender_{current_id}")
+            voice_tone = st.selectbox(
+                "Voiceover Tone:",
+                ["Documentary", "Political", "Economic", "Children", "General"],
+                key=f"voice_tone_{current_id}",
+            )
         with v_col2:
-            reading_speed = st.selectbox("Reading Speed:", ["Normal", "Slow"], key=f"speed_{current_id}")
+            voice_gender = st.selectbox("Voice Gender:", ["Female", "Male"], key=f"voice_gender_{current_id}")
         with v_col3:
+            default_spd = TONE_PROFILES.get(voice_tone, {}).get("default_speed", "Normal")
+            speed_key = f"speed_{current_id}"
+            if speed_key not in st.session_state:
+                st.session_state[speed_key] = default_spd
+            reading_speed = st.selectbox("Reading Speed:", ["Normal", "Slow"], key=speed_key)
+        with v_col4:
             st.write("")
             st.write("")
-            gen_audio_clicked = st.button("🔊 Convert Text to Audio", key=f"gen_audio_{current_id}")
+            has_existing_audio = bool(audio_b64)
+            audio_btn_label = "🔁 Re-generate Audio" if has_existing_audio else "🔊 Generate Audio"
+            gen_audio_clicked = st.button(audio_btn_label, key=f"gen_audio_{current_id}")
 
         if gen_audio_clicked:
-            text_for_audio = (edited_script or "").strip()
+            text_for_audio = clean_text_for_voiceover(edited_script or "")
             if not text_for_audio:
                 st.warning("⚠️ Script text is empty. Add or generate text first.")
             else:
                 try:
-                    with st.spinner("Generating audio track..."):
+                    with st.spinner("Synthesizing clean voiceover..."):
                         mp3_bytes = synthesize_tts_mp3(
                             text=text_for_audio,
                             voice_gender=voice_gender,
                             speed_option=reading_speed,
+                            tone_name=voice_tone,
                         )
                         encoded_audio = base64.b64encode(mp3_bytes).decode("ascii")
                         new_dur = compute_duration_info(text_for_audio)
-                        update_entry_script_and_audio(
-                            current_id,
-                            text_for_audio,
-                            new_dur,
-                            audio_b64=encoded_audio,
-                        )
+                        update_entry_script(current_id, text_for_audio, new_dur)
+                        update_entry_audio(current_id, encoded_audio)
+                        st.session_state[editor_key] = text_for_audio
                         audio_b64 = encoded_audio
-                    st.success("Audio generated successfully.")
+                    st.success(f"Audio ready ({voice_tone} | {voice_gender} | {reading_speed}).")
                 except Exception as e:
                     st.error(f"🚨 Audio Error: {str(e)}")
 
@@ -402,10 +499,16 @@ if "view_id" in st.session_state:
 else:
     topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure or اللغة العربية")
 
+    init_tone = st.selectbox(
+        "Voiceover Tone (matches topic style & narration):",
+        ["Documentary", "Political", "Economic", "Children", "General"],
+        key="init_voice_tone",
+    )
+
     prompt_box = st.text_area(
-        "Script Prompt Template (editable — use {topic} where the topic should be inserted):",
+        "Script Prompt Template (editable — supports {topic}, {tone}, {tone_style}):",
         value=st.session_state["prompt_template"],
-        height=130,
+        height=140,
     )
     st.session_state["prompt_template"] = prompt_box
 
@@ -418,9 +521,9 @@ else:
             status_msg = st.empty()
             progress_bar = st.progress(0)
             try:
-                status_msg.info("⏳ Step 1: Brainstorming Script...")
+                status_msg.info("⏳ Step 1: Brainstorming Clean Voiceover Script...")
                 progress_bar.progress(20)
-                final_prompt = build_prompt_from_template(prompt_box, topic)
+                final_prompt = build_prompt_from_template(prompt_box, topic, init_tone)
                 script = generate_gemini_script(
                     api_key=GOOGLE_API_KEY,
                     model_name=selected_model,
@@ -438,6 +541,7 @@ else:
 
                 new_id = save_to_db(topic, script, v_pexels, v_pixabay, duration_text, audio_b64="")
                 st.session_state["view_id"] = new_id
+                st.session_state[f"voice_tone_{new_id}"] = init_tone
                 progress_bar.progress(100)
                 st.success("✨ Generation Complete!")
                 time.sleep(1)
