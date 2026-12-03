@@ -18,7 +18,7 @@ import edge_tts
 
 load_dotenv()
 
-APP_VERSION = "V14"
+APP_VERSION = "V15"
 
 
 def sanitize_ascii_key(raw_key: str) -> str:
@@ -35,7 +35,13 @@ GOOGLE_API_KEY = sanitize_ascii_key(
 )
 PEXELS_API_KEY = sanitize_ascii_key(os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", ""))
 PIXABAY_API_KEY = sanitize_ascii_key(os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", ""))
-DEFAULT_PIPER_MODEL = (os.getenv("PIPER_MODEL_PATH") or st.secrets.get("PIPER_MODEL_PATH", "") or "voices/ar_JO-kareem-medium.onnx").strip()
+DEFAULT_PIPER_MODEL = (
+    os.getenv("PIPER_MODEL_PATH")
+    or st.secrets.get("PIPER_MODEL_PATH", "")
+    or "/tmp/voices/ar_JO-kareem-medium.onnx"
+).strip()
+
+PIPER_HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium"
 
 MODEL_CATALOG = {
     "Google Gemini": [
@@ -286,18 +292,42 @@ def detect_tts_lang(text: str) -> str:
     return "en"
 
 
+def ensure_piper_model_available(model_path: str) -> str:
+    target_onnx = (model_path or "").strip() or DEFAULT_PIPER_MODEL
+    target_json = f"{target_onnx}.json"
+
+    if os.path.isfile(target_onnx) and os.path.isfile(target_json):
+        return target_onnx
+
+    cache_dir = "/tmp/voices"
+    os.makedirs(cache_dir, exist_ok=True)
+    cached_onnx = os.path.join(cache_dir, "ar_JO-kareem-medium.onnx")
+    cached_json = f"{cached_onnx}.json"
+
+    if not (os.path.isfile(cached_onnx) and os.path.isfile(cached_json)):
+        for fname, dest in [
+            ("ar_JO-kareem-medium.onnx", cached_onnx),
+            ("ar_JO-kareem-medium.onnx.json", cached_json),
+        ]:
+            resp = requests.get(f"{PIPER_HF_BASE}/{fname}", stream=True, timeout=120)
+            resp.raise_for_status()
+            tmp_dest = f"{dest}.part"
+            with open(tmp_dest, "wb") as out_f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        out_f.write(chunk)
+            os.replace(tmp_dest, dest)
+
+    return cached_onnx
+
+
 def synthesize_piper_offline(
     spoken_text: str,
     model_path: str,
     speed_option: str = "Normal",
     tone_name: str = "Documentary",
 ):
-    model_file = (model_path or "").strip()
-    if not model_file or not os.path.isfile(model_file):
-        raise FileNotFoundError(
-            f"Piper model file not found at '{model_file}'. Place a valid .onnx voice model (and .onnx.json) there or set PIPER_MODEL_PATH."
-        )
-
+    model_file = ensure_piper_model_available(model_path)
     tone_cfg = TONE_PROFILES.get(tone_name, TONE_PROFILES["General"])
     length_scale = tone_cfg["piper_scale_slow"] if speed_option == "Slow" else tone_cfg["piper_scale_normal"]
 
@@ -305,7 +335,6 @@ def synthesize_piper_offline(
         wav_path = tmp_wav.name
 
     try:
-        # محاولة تشغيل أداة سطر الأوامر piper أو وحدة python -m piper
         cmd_candidates = [
             ["piper", "--model", model_file, "--output_file", wav_path, "--length_scale", str(length_scale)],
             ["python", "-m", "piper", "--model", model_file, "--output_file", wav_path, "--length_scale", str(length_scale)],
@@ -331,7 +360,6 @@ def synthesize_piper_offline(
                 last_err = f"Command not found: {cmd[0]}"
                 continue
 
-        # محاولة استدعاء حزمة piper عبر Python إن كانت مثبتة كحزمة
         try:
             from piper import PiperVoice
 
@@ -787,7 +815,7 @@ if "view_id" in st.session_state:
         piper_model_input = DEFAULT_PIPER_MODEL
         if engine_mode == "Piper TTS (Local Offline)":
             piper_model_input = st.text_input(
-                "Piper Local .onnx Model Path (offline):",
+                "Piper Local .onnx Model Path (auto-cached in /tmp/voices if missing):",
                 value=DEFAULT_PIPER_MODEL,
                 key=f"piper_model_{current_id}",
             )
