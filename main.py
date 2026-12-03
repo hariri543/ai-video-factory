@@ -9,11 +9,31 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-APP_VERSION = "V1"
+APP_VERSION = "V2"
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY", "")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY") or st.secrets.get("DEEPSEEK_API_KEY", "")
+TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY") or st.secrets.get("TOGETHER_API_KEY", "")
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY") or st.secrets.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY") or st.secrets.get("PIXABAY_API_KEY", "")
+
+MODEL_CATALOG = {
+    "Groq": [
+        "llama-4-scout-17b-16e-instruct",
+        "deepseek-r1-distill-llama-70b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+    ],
+    "DeepSeek": [
+        "deepseek-chat",
+        "deepseek-reasoner",
+    ],
+    "Together": [
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "Qwen/Qwen2.5-72B-Instruct-Turbo",
+        "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+    ],
+}
 
 
 def init_db():
@@ -58,21 +78,41 @@ def get_entry(entry_id):
     return row
 
 
-def extract_groq_script(response):
+def resolve_provider_config(provider_name):
+    if provider_name == "DeepSeek":
+        return {
+            "url": "https://api.deepseek.com/chat/completions",
+            "api_key": DEEPSEEK_API_KEY.strip(),
+            "label": "DeepSeek API Key",
+        }
+    if provider_name == "Together":
+        return {
+            "url": "https://api.together.xyz/v1/chat/completions",
+            "api_key": TOGETHER_API_KEY.strip(),
+            "label": "Together API Key",
+        }
+    return {
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "api_key": GROQ_API_KEY.strip(),
+        "label": "Groq API Key",
+    }
+
+
+def extract_script(response, provider_name):
     try:
         data = response.json()
     except ValueError:
-        raise Exception(f"Non-JSON response from Groq (HTTP {response.status_code}): {response.text[:300]}")
+        raise Exception(f"Non-JSON response from {provider_name} (HTTP {response.status_code}): {response.text[:300]}")
 
     if not response.ok or "choices" not in data:
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             msg = data["error"].get("message") or json.dumps(data["error"])
-            raise Exception(f"Groq API Error (HTTP {response.status_code}): {msg}")
-        raise Exception(f"Unexpected Groq response (HTTP {response.status_code}): {str(data)[:300]}")
+            raise Exception(f"{provider_name} API Error (HTTP {response.status_code}): {msg}")
+        raise Exception(f"Unexpected {provider_name} response (HTTP {response.status_code}): {str(data)[:300]}")
 
     choices = data.get("choices") or []
     if not choices or "message" not in choices[0] or "content" not in choices[0]["message"]:
-        raise Exception(f"Groq returned empty choices: {str(data)[:300]}")
+        raise Exception(f"{provider_name} returned empty choices: {str(data)[:300]}")
 
     return choices[0]["message"]["content"]
 
@@ -84,12 +124,10 @@ st.set_page_config(page_title=f"AI Video factory - {APP_VERSION}", layout="wide"
 st.sidebar.title("Factory Control")
 st.sidebar.caption(f"Version: {APP_VERSION}")
 st.sidebar.subheader("Brain Configuration")
-available_models = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-    "gemma2-9b-it",
-    "mixtral-8x7b-32768",
-]
+
+providers = list(MODEL_CATALOG.keys())
+selected_provider = st.sidebar.selectbox("AI Provider:", providers)
+available_models = MODEL_CATALOG[selected_provider]
 preset_model = st.sidebar.selectbox("Active AI Model:", available_models)
 custom_model = st.sidebar.text_input("Custom Model ID (optional):", placeholder="Leave empty to use selection above")
 selected_model = custom_model.strip() if custom_model.strip() else preset_model
@@ -154,8 +192,9 @@ else:
     topic = st.text_input("Enter video topic:", placeholder="e.g., The future of smart infrastructure")
 
     if st.button("Generate & Compare Assets"):
-        if not GROQ_API_KEY:
-            st.error("❌ Groq API Key is missing.")
+        provider_cfg = resolve_provider_config(selected_provider)
+        if not provider_cfg["api_key"]:
+            st.error(f"❌ {provider_cfg['label']} is missing.")
         elif not topic:
             st.warning("⚠️ Please enter a topic.")
         else:
@@ -165,7 +204,7 @@ else:
                 status_msg.info("⏳ Step 1: Brainstorming Script...")
                 progress_bar.progress(20)
                 headers = {
-                    "Authorization": f"Bearer {GROQ_API_KEY.strip()}",
+                    "Authorization": f"Bearer {provider_cfg['api_key']}",
                     "Content-Type": "application/json",
                 }
                 payload = {
@@ -173,12 +212,12 @@ else:
                     "messages": [{"role": "user", "content": f"Write a detailed video script about {topic}"}],
                 }
                 res = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
+                    provider_cfg["url"],
                     json=payload,
                     headers=headers,
                     timeout=30,
                 )
-                script = extract_groq_script(res)
+                script = extract_script(res, selected_provider)
 
                 word_count = len(script.split())
                 est_seconds = math.ceil(word_count / 2.5)
